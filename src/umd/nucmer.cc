@@ -119,14 +119,18 @@ std::unique_ptr<std::ifstream> sequence_info::open_path(const char* path) {
 }
 
 sequence_info::sequence_info(std::istream& data, size_t chunk_size)  {
-  std::string meta, line;
+  std::string line;
+  const char* bases = "acgt";
 
   int c = data.peek();
   if(c != '>')
     throw std::runtime_error(std::string("First character must be a '>', got '") + (char)c + "'");
 
+  if(chunk_size != std::numeric_limits<size_t>::max())
+    sequence.reserve(chunk_size + 1024);
+
   while(c != EOF && sequence.size() < chunk_size) {
-    std::getline(data, line); // Load one line at a time.
+    std::getline(data, line); // Load header line
 
     // Read metadata
     const size_t header_offset = headers.size();
@@ -140,25 +144,28 @@ sequence_info::sequence_info(std::istream& data, size_t chunk_size)  {
       headers += line.substr(start, end - start);
     headers += '\0';
 
-    // Read sequence
+    // Read sequence line-by-line, lowercasing and replacing 'n' in a single pass
     sequence += '`';
     const size_t sequence_offset = sequence.size();
-    for(c = data.peek(); c != EOF && c != '>'; c = data.peek()) {
-      for(c = data.get(); c != EOF && c != '\n'; c = data.get()) { // Copy a line
-        if(std::isspace(c)) continue;
-        sequence += std::tolower(c);
-      // std::getline(data, line);
-      // const size_t start = line.find_first_not_of(" ");
-      // const size_t end = std::min(line.size(), line.find_last_not_of(" \t"));
-      // for(size_t i = start; i <= end; ++i)
-      //   sequence += std::tolower(line[i]);
+    while((c = data.peek()) != EOF && c != '>') {
+      if(!std::getline(data, line))
+        break;
+      const size_t cur_len = sequence.size();
+      sequence.resize(cur_len + line.size());
+      char* dst = &sequence[cur_len];
+      for(unsigned char ch : line) {
+        if(std::isspace(ch)) continue;
+        char lc = std::tolower(ch);
+        if(lc == 'n')
+          lc = bases[rand() % 4];
+        *dst++ = lc;
       }
+      sequence.resize(dst - sequence.data());
     }
 
     records.push_back({ sequence_offset, header_offset });
   }
   sequence += '`';
-  replace_n_random_letter(sequence);
   records.push_back({ sequence.size(), headers.size() });
 }
 
