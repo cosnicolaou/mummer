@@ -3,6 +3,7 @@
 
 #include <iostream>
 #include <cassert>
+#include <cstdint>
 #include <mummer/dset.hpp>
 #include <mummer/openmp_qsort.hpp>
 
@@ -14,9 +15,9 @@ struct  Match_t {
   long int     Simple_Score;
   long int     Simple_From;
   long int     Simple_Adj;
-  unsigned int cluster_id:30;
-  unsigned int Good:1;
-  unsigned int Tentative:1;
+  uint64_t     cluster_id:62;
+  uint64_t     Good:1;
+  uint64_t     Tentative:1;
   Match_t() = default;
   Match_t(long int S1, long int S2, long int L) : Start1(S1), Start2(S2), Len(L), Good(true), Tentative(false) { }
 };
@@ -25,11 +26,11 @@ struct  Match_t {
 // Union find data structures. Indices MUST be in the range [1, s],
 // where s is the size given to reset (no checks).
 struct UnionFind {
-  std::vector<int> m_UF;
+  std::vector<int64_t> m_UF;
 
-  void reset(size_t s);         // Reset to given size
-  int  find(int a);             //  Return the id of the set containing  a  in  UF .
-  void union_sets(int a, int b); //  Union the sets whose id's are  a  and  b  in  UF .
+  void    reset(size_t s);               // Reset to given size
+  int64_t find(int64_t a);               //  Return the id of the set containing  a  in  UF .
+  void    union_sets(int64_t a, int64_t b); //  Union the sets whose id's are  a  and  b  in  UF .
 };
 typedef std::vector<Match_t>      cluster_type;
 typedef std::vector<cluster_type> clusters_type;
@@ -50,14 +51,14 @@ struct ClusterMatches {
   { }
 
   template<typename Output>
-  int Cluster_each(Match_t * A, UnionFind& UF, int N, Output out) const;
+  int64_t Cluster_each(Match_t * A, UnionFind& UF, int64_t N, Output out) const;
 
   // Like Cluster_each, but adapted for long query with many matches.
   template<typename Output>
-  int Cluster_each_long(Match_t * A, int N, Output out) const;
+  int64_t Cluster_each_long(Match_t * A, int64_t N, Output out) const;
 
   //  Process matches  A [1 .. N]  and append them to clusters
-  int  Process_Matches(Match_t * A, UnionFind& UF, int N, clusters_type& clusters) const {
+  int64_t  Process_Matches(Match_t * A, UnionFind& UF, int64_t N, clusters_type& clusters) const {
     return Cluster_each(A, UF, N, [&](cluster_type&& cl) { clusters.push_back(std::move(cl)); });
   }
 
@@ -67,10 +68,10 @@ struct ClusterMatches {
 
 protected:
   template<typename Output>
-  int  Process_Cluster(Match_t * A, int N, Output out) const;
+  int64_t  Process_Cluster(Match_t * A, int64_t N, Output out) const;
 
   //  Remove from  A [0 .. (N - 1)]  any matches that are internal to a repeat,
-  static int Filter_Matches(Match_t* A, const int N);
+  static int64_t Filter_Matches(Match_t* A, const int64_t N);
 
   // Matches ordering
   static inline bool By_Start2(const Match_t& A, const Match_t& B) {
@@ -88,7 +89,7 @@ protected:
 //
 
 template<typename Output>
-int ClusterMatches::Cluster_each(Match_t * A, UnionFind& UF, int N, Output out) const {
+int64_t ClusterMatches::Cluster_each(Match_t * A, UnionFind& UF, int64_t N, Output out) const {
   //  Process matches  A [1 .. N]  and output them after
   //  a line containing  label .
 
@@ -99,23 +100,23 @@ int ClusterMatches::Cluster_each(Match_t * A, UnionFind& UF, int N, Output out) 
   std::sort(A + 1, A + N + 1, By_Start2);
   N = Filter_Matches (A + 1, N);
 
-  for  (int i = 1;  i < N;  i ++) {
+  for  (int64_t i = 1;  i < N;  i ++) {
     long int i_end  = A [i] . Start2 + A [i] . Len;
     long int i_diag = A [i] . Start2 - A [i] . Start1;
 
-    for  (int j = i + 1;  j <= N;  j ++) {
+    for  (int64_t j = i + 1;  j <= N;  j ++) {
       long int sep = A [j] . Start2 - i_end;
       if  (sep > Max_Separation)
         break;
 
       long int diag_diff = std::abs ((A [j] . Start2 - A [j] . Start1) - i_diag);
-      if  (diag_diff <= std::max(Fixed_Separation, (int)(Separation_Factor * sep)))
+      if  (diag_diff <= std::max((int64_t)Fixed_Separation, (int64_t)(Separation_Factor * sep)))
         UF.union_sets(UF.find(i), UF.find(j));
     }
   }
 
   //  Set the cluster id of each match and reset Good flag
-  for  (int i = 1;  i <= N;  i ++) {
+  for  (int64_t i = 1;  i <= N;  i ++) {
     A [i] . cluster_id = UF.find (i);
     assert(A[i].cluster_id > 0);
     A[i].Good = false;
@@ -123,9 +124,9 @@ int ClusterMatches::Cluster_each(Match_t * A, UnionFind& UF, int N, Output out) 
   std::sort(A + 1, A + N + 1, By_Cluster);
 
   // Determine and process clusters
-  int cluster_size, print_ct = 0;
-  for (int i = 1;  i <= N;  i += cluster_size) {
-    int j;
+  int64_t cluster_size, print_ct = 0;
+  for (int64_t i = 1;  i <= N;  i += cluster_size) {
+    int64_t j;
     for  (j = i + 1;  j <= N && A [i] . cluster_id == A [j] . cluster_id;  j ++)
       ;
     cluster_size = j - i;
@@ -135,36 +136,37 @@ int ClusterMatches::Cluster_each(Match_t * A, UnionFind& UF, int N, Output out) 
 }
 
 template<typename Output>
-int ClusterMatches::Cluster_each_long(Match_t * A, int N, Output out) const {
+int64_t ClusterMatches::Cluster_each_long(Match_t * A, int64_t N, Output out) const {
   //  Process matches  A [1 .. N]  and output them after
   //  a line containing  label .
 
   //  Use Union-Find to create connected-components based on
   //  separation and similar diagonals between matches
-  DisjointSets UF(N + 1);
+  UnionFind UF;
+  UF.reset(N);
 
   openmp_qsort(A + 1, A + N + 1, By_Start2);
   N = Filter_Matches (A + 1, N);
 
 //#pragma omp parallel for schedule(dynamic)
-  for  (int i = 1;  i < N;  i ++) {
+  for  (int64_t i = 1;  i < N;  i ++) {
     long int i_end  = A [i] . Start2 + A [i] . Len;
     long int i_diag = A [i] . Start2 - A [i] . Start1;
 
-    for  (int j = i + 1;  j <= N;  j ++) {
+    for  (int64_t j = i + 1;  j <= N;  j ++) {
       long int sep = A [j] . Start2 - i_end;
       if  (sep > Max_Separation)
         break;
 
       long int diag_diff = std::abs ((A [j] . Start2 - A [j] . Start1) - i_diag);
-      if  (diag_diff <= std::max(Fixed_Separation, (int)(Separation_Factor * sep)))
+      if  (diag_diff <= std::max((int64_t)Fixed_Separation, (int64_t)(Separation_Factor * sep)))
         UF.union_sets(UF.find(i), UF.find(j));
     }
   }
 
   //  Set the cluster id of each match and reset Good flag
 //#pragma omp parallel for
-  for  (int i = 1;  i <= N;  i ++) {
+  for  (int64_t i = 1;  i <= N;  i ++) {
     A [i] . cluster_id = UF.find (i);
     assert(A[i].cluster_id > 0);
     A[i].Good = false;
@@ -172,12 +174,12 @@ int ClusterMatches::Cluster_each_long(Match_t * A, int N, Output out) const {
   openmp_qsort(A + 1, A + N + 1, By_Cluster);
 
   // Determine and process clusters
-  int cluster_size, print_ct = 0;
+  int64_t cluster_size, print_ct = 0;
 //#pragma omp parallel
   {
 //#pragma omp single
-    for (int i = 1;  i <= N;  i += cluster_size) {
-      int j;
+    for (int64_t i = 1;  i <= N;  i += cluster_size) {
+      int64_t j;
       for  (j = i + 1;  j <= N && A [i] . cluster_id == A [j] . cluster_id;  j ++)
         ;
       cluster_size = j - i;
@@ -190,20 +192,20 @@ int ClusterMatches::Cluster_each_long(Match_t * A, int N, Output out) const {
 }
 
 template<typename Output>
-int ClusterMatches::Process_Cluster(Match_t * A, int N, Output out) const {
+int64_t ClusterMatches::Process_Cluster(Match_t * A, int64_t N, Output out) const {
 //  Process the cluster of matches in  A [0 .. (N - 1)]  and output them
 //  after a line containing  label .  Return the number of clusters
 //  printed.
-  int  count = 0;
+  int64_t count = 0;
 
   while(N > 0) {
     std::vector<Match_t> cluster; // Potential cluster
 
-    for  (int i = 0;  i < N;  i ++) {
+    for  (int64_t i = 0;  i < N;  i ++) {
       A [i] . Simple_Score = A [i] . Len;
       A [i] . Simple_Adj = 0;
       A [i] . Simple_From = -1;
-      for  (int j = 0;  j < i;  j ++) {
+      for  (int64_t j = 0;  j < i;  j ++) {
         const long int Olap1 = A [j] . Start1 + A [j] . Len - A [i] . Start1;
         const long int Olap2 = A [j] . Start2 + A [j] . Len - A [i] . Start2;
         const long int Olap = std::max(std::max((long)0, Olap1), Olap2);
@@ -220,14 +222,14 @@ int ClusterMatches::Process_Cluster(Match_t * A, int N, Output out) const {
       }
     }
 
-    int best = 0;
-    for  (int i = 1;  i < N;  i ++)
+    int64_t best = 0;
+    for  (int64_t i = 1;  i < N;  i ++)
       if  (A [i] . Simple_Score > A [best] . Simple_Score)
         best = i;
     long int total = 0;
     long int hi    = LONG_MIN;
     long int lo    = LONG_MAX;
-    for  (int i = best;  i >= 0;  i = A [i] . Simple_From) {
+    for  (int64_t i = best;  i >= 0;  i = A [i] . Simple_From) {
       A [i] . Good = true;
       total += A [i] . Len;
       hi = std::max(hi, A[i].Start1 + A[i].Len);
@@ -237,7 +239,7 @@ int ClusterMatches::Process_Cluster(Match_t * A, int N, Output out) const {
 
     if  (score >= Min_Output_Score) {
       count ++;
-      for  (int i = 0;  i < N;  i ++)
+      for  (int64_t i = 0;  i < N;  i ++)
         if  (A [i] . Good)
           cluster.push_back(A[i]);
       out(std::move(cluster));

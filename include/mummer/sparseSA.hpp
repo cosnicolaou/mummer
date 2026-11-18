@@ -9,6 +9,7 @@
 #include <limits>
 #include <type_traits>
 #include <limits.h>
+#include <cstdint>
 #include <cstring>
 #include <cassert>
 #include <cmath>
@@ -176,9 +177,9 @@ inline match_t make_match(long r, long q, long l, long max) {
 
 struct saTuple_t {
     saTuple_t(): left(0), right(0) {}
-    saTuple_t(unsigned int l, unsigned int r): left(l), right(r) {}
-    unsigned int left;
-    unsigned int right;
+    saTuple_t(int64_t l, int64_t r): left(l), right(r) {}
+    int64_t left;
+    int64_t right;
   bool operator==(const saTuple_t& rhs) const {
     return left == rhs.left && right == rhs.right;
   }

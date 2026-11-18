@@ -31,18 +31,18 @@ void UnionFind::reset(size_t s) {
   assert(m_UF[0] == -1 && m_UF[s] == -1);
 }
 
-int UnionFind::find(int a) { //  Return the id of the set containing  a  in  UF .
+int64_t UnionFind::find(int64_t a) { //  Return the id of the set containing  a  in  UF .
   if(m_UF [a] < 0) return  a;
-  int i;
+  int64_t i;
   for(i = a;  m_UF [i] > 0;  i = m_UF [i]) ;
-  for(int k, j = a;  m_UF [j] != i;  j = k) {
+  for(int64_t k, j = a;  m_UF [j] != i;  j = k) {
     k = m_UF [j];
     m_UF [j] = i;
   }
   return  i;
 }
 
-void UnionFind::union_sets(int a, int b) { //  Union the sets whose id's are  a  and  b  in  UF .
+void UnionFind::union_sets(int64_t a, int64_t b) { //  Union the sets whose id's are  a  and  b  in  UF .
   if(a == b) return;
   assert (m_UF [a] < 0 && m_UF [b] < 0);
 
@@ -55,7 +55,7 @@ void UnionFind::union_sets(int a, int b) { //  Union the sets whose id's are  a 
   }
 }
 
-int ClusterMatches::Filter_Matches(Match_t * A, const int N) {
+int64_t ClusterMatches::Filter_Matches(Match_t * A, const int64_t N) {
 //  Remove from  A [0 .. (N - 1)]  any matches that are internal to a repeat,
 //  e.g., if seq1 has 27 As and seq2 has 20 then the first and
 //  last matches will be kept, but the 6 matches in the middle will
@@ -64,25 +64,25 @@ int ClusterMatches::Filter_Matches(Match_t * A, const int N) {
 //  reduce the value of  N  if any matches are removed.
 //  Matches in  A  *MUST* be sorted by  Start2  value.
 //#pragma omp parallel for schedule(dynamic)
-  for  (int i = 0;  i < N - 1;  i ++) {
+  for  (int64_t i = 0;  i < N - 1;  i ++) {
     if  (! A[i].Good) continue;
 
-    const int i_diag = A[i].Start2 - A[i].Start1;
-    int       i_end  = A[i].Start2 + A[i].Len;
+    const int64_t i_diag = A[i].Start2 - A[i].Start1;
+    int64_t       i_end  = A[i].Start2 + A[i].Len;
 
-    for  (int j = i + 1;  j < N && A[j].Start2 <= i_end;  j ++) {
+    for  (int64_t j = i + 1;  j < N && A[j].Start2 <= i_end;  j ++) {
       assert (A[i].Start2 <= A[j].Start2);
       if  (! A[j].Good) continue;
-      int j_diag = A[j].Start2 - A[j].Start1;
+      int64_t j_diag = A[j].Start2 - A[j].Start1;
       if  (i_diag == j_diag) {
-        int  j_extent = A[j].Len + A[j].Start2 - A[i].Start2;
+        int64_t  j_extent = A[j].Len + A[j].Start2 - A[i].Start2;
         if  (j_extent > A[i].Len) {
           A[i].Len = j_extent;
           i_end = A[i].Start2 + j_extent;
         }
         A[j].Good = false;
       } else if  (A[i].Start1 == A[j].Start1) {
-        int olap = A[i].Start2 + A[i].Len - A[j].Start2;
+        int64_t olap = A[i].Start2 + A[i].Len - A[j].Start2;
         if  (A[i].Len < A[j].Len) {
           if  (olap >=  A[i].Len / 2) {
             A[i].Good = false;
@@ -101,7 +101,7 @@ int ClusterMatches::Filter_Matches(Match_t * A, const int N) {
           }
         }
       } else if  (A[i].Start2 == A[j].Start2) {
-        int olap = A[i].Start1 + A[i].Len - A[j].Start1;
+        int64_t olap = A[i].Start1 + A[i].Len - A[j].Start1;
         if  (A[i].Len < A[j].Len) {
           if  (olap >=  A[i].Len / 2) {
             A[i].Good = false;
