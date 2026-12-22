@@ -8,8 +8,14 @@
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #define MUMMER_USE_NEON 1
+#define MUMMER_USE_X86_SIMD 0
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define MUMMER_USE_NEON 0
+#define MUMMER_USE_X86_SIMD 1
 #else
 #define MUMMER_USE_NEON 0
+#define MUMMER_USE_X86_SIMD 0
 #endif
 
 namespace mummer {
@@ -463,6 +469,1350 @@ static bool alignEngineNuc16NEON
 }
 #endif // MUMMER_USE_NEON
 
+#if MUMMER_USE_X86_SIMD
+static int detectX86Simd() {
+  __builtin_cpu_init();
+  if(__builtin_cpu_supports("avx2"))   return 2;
+  if(__builtin_cpu_supports("sse4.1")) return 1;
+  return 0;
+}
+
+// 16-lane int16_t AVX2 anti-diagonal engine for NUCLEOTIDE non-forced alignments
+template<bool DoTraceback, bool Forward>
+__attribute__((target("avx2")))
+static void alignEngineNuc16AVX2
+     (const char* A, const char* B, long int N, long int M,
+      int break_len, int banding, unsigned int m_o,
+      DiagonalMatrix& Diag,
+      long int& FinishCt, long int& FinishCDi, bool& TargetReached)
+{
+  static constexpr int16_t MIN_S16  = -25000;
+  static constexpr int16_t OPEN_GAP = -10;
+  static constexpr int16_t CONT_GAP = -7;
+  static constexpr int16_t GOOD_S   = 3;
+  static constexpr int16_t BAD_S    = -7;
+  static constexpr long int Dir     = Forward ? 1 : -1;
+
+  int32_t high_score  = MIN_S16;
+  int32_t xhigh_score = MIN_S16;
+  const int32_t max_diff = 3 * break_len;
+
+  long int Dl         = 2;
+  long int lbound     = 0;
+  long int rbound     = 0;
+  FinishCt            = 0;
+  FinishCDi           = 0;
+  long int xFinishCt  = 0;
+  long int xFinishCDi = 0;
+
+  double Dmid  = 0.5;
+  double Dband = banding / 2.0;
+  const long int L = N < M ? N : M;
+
+  Diag.clear();
+  {
+    auto& D0 = Diag.s16[0];
+    D0.ensure(1);
+    D0.lbound  = lbound;
+    D0.rbound  = rbound++;
+    D0.del[0]  = MIN_S16;
+    D0.ins[0]  = MIN_S16;
+    D0.mat[0]  = 0;
+    D0.maxv[0] = 0;
+    if(DoTraceback) {
+      Diag.diag_lbound.push_back(0);
+      Diag.diag_offset.push_back(0);
+      Diag.bt_pool.push_back(packBT(0, 0, START, MATCH));
+    }
+  }
+
+  const __m256i v_open = _mm256_set1_epi16(OPEN_GAP);
+  const __m256i v_cont = _mm256_set1_epi16(CONT_GAP);
+  const __m256i v_good = _mm256_set1_epi16(GOOD_S);
+  const __m256i v_bad  = _mm256_set1_epi16(BAD_S);
+  const __m256i v_DEL  = _mm256_set1_epi16(DELETE);
+  const __m256i v_INS  = _mm256_set1_epi16(INSERT);
+  const __m256i v_MAT  = _mm256_set1_epi16(MATCH);
+  const __m128i v_rev16 = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+  const __m128i v_mask_upper = _mm_set1_epi8(static_cast<char>(0xDF));
+  const __m128i v_A = _mm_set1_epi8('A');
+  const __m128i v_C = _mm_set1_epi8('C');
+  const __m128i v_G = _mm_set1_epi8('G');
+  const __m128i v_T = _mm_set1_epi8('T');
+
+  long int Dct;
+  for(Dct = 1; Dct <= N + M && (Dct - FinishCt) <= break_len && lbound <= rbound; ++Dct) {
+    const long int Ds = rbound - lbound + 1;
+    auto& CurD = Diag.s16[Dct % 3];
+    CurD.ensure(static_cast<size_t>(Ds));
+    CurD.lbound = lbound;
+    CurD.rbound = rbound;
+
+    uint8_t* cur_bt = nullptr;
+    if(DoTraceback) {
+      Diag.diag_lbound.push_back(lbound);
+      const size_t off = Diag.bt_pool.size();
+      Diag.diag_offset.push_back(off);
+      Diag.bt_pool.resize(off + static_cast<size_t>(Ds));
+      cur_bt = Diag.bt_pool.data() + off;
+    }
+
+    int Iadj, Madj;
+    if(Dct <= N) {
+      Iadj = 0;
+      Madj = -1;
+    } else {
+      Iadj = 1;
+      Madj = (Dct == N + 1) ? 0 : 1;
+    }
+    const int Dadj = Iadj - 1;
+
+    const auto& PrevD    = Diag.s16[(Dct - 1) % 3];
+    const long int PDs   = PrevD.rbound - PrevD.lbound + 1;
+    const long int pdi0  = lbound + Dadj - PrevD.lbound;
+
+    const auto& PPrevD   = Diag.s16[(Dct >= 2 ? (Dct - 2) : 0) % 3];
+    const long int PPDs  = (Dct >= 2) ? (PPrevD.rbound - PPrevD.lbound + 1) : 0;
+    const long int ppdi0 = (Dct >= 2) ? (lbound + Madj - PPrevD.lbound) : 0;
+
+    const int16_t* p_del_arr  = PrevD.del.data();
+    const int16_t* p_ins_arr  = PrevD.ins.data();
+    const int16_t* p_mat_arr  = PrevD.mat.data();
+    const int16_t* pp_del_arr = PPrevD.del.data();
+    const int16_t* pp_ins_arr = PPrevD.ins.data();
+    const int16_t* pp_mat_arr = PPrevD.mat.data();
+
+    int16_t* c_del_arr = CurD.del.data();
+    int16_t* c_ins_arr = CurD.ins.data();
+    int16_t* c_mat_arr = CurD.mat.data();
+    int16_t* c_max_arr = CurD.maxv.data();
+
+    const long int a0 = (Dct <= N ? (Dct - lbound) : (N - lbound)) * Dir;
+    const long int b0 = (Dct <= N ? lbound : (Dct - N + lbound)) * Dir;
+
+    auto do_scalar = [&](long int Di) {
+      const long int pdi  = pdi0 + Di;
+      const long int ppdi = ppdi0 + Di;
+
+      int16_t dv = MIN_S16;
+      int du = 0;
+      if(pdi >= 0 && pdi < PDs) {
+        int16_t d0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_del_arr[pdi]) + CONT_GAP));
+        int16_t i0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_ins_arr[pdi]) + OPEN_GAP));
+        int16_t m0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_mat_arr[pdi]) + OPEN_GAP));
+        du = scoreEdit16(d0, i0, m0, dv);
+      }
+
+      int16_t iv = MIN_S16;
+      int iu = 0;
+      const long int pdi_ins = pdi + 1;
+      if(pdi_ins >= 0 && pdi_ins < PDs) {
+        int16_t d0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_del_arr[pdi_ins]) + OPEN_GAP));
+        int16_t i0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_ins_arr[pdi_ins]) + CONT_GAP));
+        int16_t m0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_mat_arr[pdi_ins]) + OPEN_GAP));
+        iu = scoreEdit16(d0, i0, m0, iv);
+      }
+
+      int16_t mv = MIN_S16;
+      int mu = 0;
+      if(Dct >= 2 && ppdi >= 0 && ppdi < PPDs) {
+        mu = scoreEdit16(pp_del_arr[ppdi], pp_ins_arr[ppdi], pp_mat_arr[ppdi], mv);
+        const int32_t sc = scoreMatchNuc(static_cast<unsigned char>(A[a0 - Di * Dir]),
+                                         static_cast<unsigned char>(B[b0 + Di * Dir]));
+        mv = static_cast<int16_t>(std::clamp<int32_t>(int32_t(mv) + sc, -32768, 32767));
+      }
+
+      int16_t mxv;
+      const int mxe = scoreEdit16(dv, iv, mv, mxv);
+      c_del_arr[Di] = dv;
+      c_ins_arr[Di] = iv;
+      c_mat_arr[Di] = mv;
+      c_max_arr[Di] = mxv;
+      if(DoTraceback)
+        cur_bt[Di] = packBT(du, iu, mu, mxe);
+      return mxv;
+    };
+
+    int16_t diag_max = MIN_S16;
+    long int v_start = Ds;
+    long int v_end   = Ds;
+    if(Dct >= 2 && Ds >= 16) {
+      v_start = std::max<long int>(0, std::max<long int>(-pdi0, -ppdi0));
+      v_end   = std::min<long int>(Ds, std::min<long int>(PDs - 1 - pdi0, PPDs - ppdi0));
+      if(v_start > v_end) v_start = v_end = Ds;
+    }
+
+    long int Di = 0;
+    for(; Di < v_start; ++Di) {
+      int16_t v = do_scalar(Di);
+      if(v > diag_max) diag_max = v;
+    }
+
+    __m256i v_dmax = _mm256_set1_epi16(diag_max);
+    for(; Di + 16 <= v_end; Di += 16) {
+      const long int pdi  = pdi0 + Di;
+      const long int ppdi = ppdi0 + Di;
+
+      __m256i pd_del = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_del_arr + pdi)), v_cont);
+      __m256i pd_ins = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_ins_arr + pdi)), v_open);
+      __m256i pd_mat = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_mat_arr + pdi)), v_open);
+      __m256i d_m1   = _mm256_max_epi16(pd_del, pd_ins);
+      __m256i v_dv   = _mm256_max_epi16(d_m1, pd_mat);
+
+      __m256i pi_del = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_del_arr + pdi + 1)), v_open);
+      __m256i pi_ins = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_ins_arr + pdi + 1)), v_cont);
+      __m256i pi_mat = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_mat_arr + pdi + 1)), v_open);
+      __m256i i_m1   = _mm256_max_epi16(pi_del, pi_ins);
+      __m256i v_iv   = _mm256_max_epi16(i_m1, pi_mat);
+
+      __m256i pm_del = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp_del_arr + ppdi));
+      __m256i pm_ins = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp_ins_arr + ppdi));
+      __m256i pm_mat = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp_mat_arr + ppdi));
+      __m256i m_m1   = _mm256_max_epi16(pm_del, pm_ins);
+      __m256i v_mv   = _mm256_max_epi16(m_m1, pm_mat);
+
+      __m128i va, vb;
+      if(Forward) {
+        va = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(A + a0 - Di - 15)), v_rev16);
+        vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(B + b0 + Di));
+      } else {
+        va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(A + a0 + Di));
+        vb = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(B + b0 - Di - 15)), v_rev16);
+      }
+      __m128i ua      = _mm_and_si128(va, v_mask_upper);
+      __m128i ub      = _mm_and_si128(vb, v_mask_upper);
+      __m128i eq      = _mm_cmpeq_epi8(ua, ub);
+      __m128i is_acgt = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(ua, v_A), _mm_cmpeq_epi8(ua, v_C)),
+                                     _mm_or_si128(_mm_cmpeq_epi8(ua, v_G), _mm_cmpeq_epi8(ua, v_T)));
+      __m128i mm8     = _mm_and_si128(eq, is_acgt);
+      __m256i mm16    = _mm256_cvtepi8_epi16(mm8);
+      __m256i v_sc    = _mm256_blendv_epi8(v_bad, v_good, mm16);
+      v_mv = _mm256_adds_epi16(v_mv, v_sc);
+
+      __m256i c_m1  = _mm256_max_epi16(v_dv, v_iv);
+      __m256i v_mxv = _mm256_max_epi16(c_m1, v_mv);
+      v_dmax = _mm256_max_epi16(v_dmax, v_mxv);
+
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(c_del_arr + Di), v_dv);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(c_ins_arr + Di), v_iv);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(c_mat_arr + Di), v_mv);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(c_max_arr + Di), v_mxv);
+
+      if(DoTraceback) {
+        __m256i d_c1 = _mm256_blendv_epi8(v_INS, v_DEL, _mm256_cmpgt_epi16(pd_del, pd_ins));
+        __m256i d_u  = _mm256_blendv_epi8(v_MAT, d_c1, _mm256_cmpgt_epi16(d_m1, pd_mat));
+
+        __m256i i_c1 = _mm256_blendv_epi8(v_INS, v_DEL, _mm256_cmpgt_epi16(pi_del, pi_ins));
+        __m256i i_u  = _mm256_blendv_epi8(v_MAT, i_c1, _mm256_cmpgt_epi16(i_m1, pi_mat));
+
+        __m256i m_c1 = _mm256_blendv_epi8(v_INS, v_DEL, _mm256_cmpgt_epi16(pm_del, pm_ins));
+        __m256i m_u  = _mm256_blendv_epi8(v_MAT, m_c1, _mm256_cmpgt_epi16(m_m1, pm_mat));
+
+        __m256i x_c1 = _mm256_blendv_epi8(v_INS, v_DEL, _mm256_cmpgt_epi16(v_dv, v_iv));
+        __m256i x_u  = _mm256_blendv_epi8(v_MAT, x_c1, _mm256_cmpgt_epi16(c_m1, v_mv));
+
+        __m256i bt16 = _mm256_or_si256(_mm256_or_si256(d_u, _mm256_slli_epi16(i_u, 2)),
+                                       _mm256_or_si256(_mm256_slli_epi16(m_u, 4), _mm256_slli_epi16(x_u, 6)));
+        __m128i lo = _mm256_castsi256_si128(bt16);
+        __m128i hi = _mm256_extracti128_si256(bt16, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(cur_bt + Di), _mm_packus_epi16(lo, hi));
+      }
+    }
+    {
+      __m128i m128 = _mm_max_epi16(_mm256_castsi256_si128(v_dmax), _mm256_extracti128_si256(v_dmax, 1));
+      m128 = _mm_max_epi16(m128, _mm_srli_si128(m128, 8));
+      m128 = _mm_max_epi16(m128, _mm_srli_si128(m128, 4));
+      m128 = _mm_max_epi16(m128, _mm_srli_si128(m128, 2));
+      diag_max = static_cast<int16_t>(_mm_extract_epi16(m128, 0));
+    }
+
+    for(; Di < Ds; ++Di) {
+      int16_t v = do_scalar(Di);
+      if(v > diag_max) diag_max = v;
+    }
+
+    if(static_cast<int32_t>(diag_max) >= high_score) {
+      high_score = diag_max;
+      FinishCt   = Dct;
+      for(long int k = Ds - 1; k >= 0; --k) {
+        if(c_max_arr[k] == diag_max) {
+          FinishCDi = lbound + k;
+          break;
+        }
+      }
+    }
+
+    if((m_o & SEQEND_BIT) && Dct >= L) {
+      if(L == N) {
+        if(lbound == 0 && c_max_arr[0] >= xhigh_score) {
+          xhigh_score = c_max_arr[0];
+          xFinishCt   = Dct;
+          xFinishCDi  = 0;
+        }
+      } else {
+        if(rbound == M && c_max_arr[M - lbound] >= xhigh_score) {
+          xhigh_score = c_max_arr[M - lbound];
+          xFinishCt   = Dct;
+          xFinishCDi  = M;
+        }
+      }
+    }
+
+    const int32_t trim_thresh = high_score - max_diff;
+    for(long int k = 0; k < Ds; ++k) {
+      if(static_cast<int32_t>(c_max_arr[k]) < trim_thresh)
+        lbound++;
+      else
+        break;
+    }
+    for(long int k = Ds - 1; k >= 0; --k) {
+      if(static_cast<int32_t>(c_max_arr[k]) < trim_thresh)
+        rbound--;
+      else
+        break;
+    }
+
+    if(Dct < N && Dct < M) {
+      Dl++; rbound++; Dmid = (Dct + 1) / 2.0;
+    } else if(Dct >= N && Dct >= M) {
+      Dl--; lbound--; Dmid = N - (Dct + 1) / 2.0;
+    } else if(Dct >= N) {
+      lbound--; Dmid = N - (Dct + 1) / 2.0;
+    } else {
+      rbound++; Dmid = (Dct + 1) / 2.0;
+    }
+
+    if(Dband > 0) {
+      long int tlb = static_cast<long int>(ceil(Dmid - Dband));
+      if(lbound < tlb) lbound = tlb;
+      long int trb = static_cast<long int>(floor(Dmid + Dband));
+      if(rbound > trb) rbound = trb;
+    }
+
+    if(lbound < 0) lbound = 0;
+    if(rbound >= Dl) rbound = Dl - 1;
+  }
+  Dct--;
+
+  TargetReached = false;
+  if(Dct == N + M) {
+    if((~m_o & OPTIMAL_BIT) || (m_o & SEQEND_BIT)) {
+      TargetReached = true;
+      FinishCt      = N + M;
+      FinishCDi     = 0;
+    } else if(FinishCt == Dct) {
+      TargetReached = true;
+    }
+  } else if((m_o & SEQEND_BIT) && xFinishCt != 0) {
+    FinishCt  = xFinishCt;
+    FinishCDi = xFinishCDi;
+  }
+}
+
+// 8-lane int32_t AVX2 anti-diagonal engine for NUCLEOTIDE alignments (including FORCED_BIT)
+template<bool DoTraceback, bool Forward>
+__attribute__((target("avx2")))
+static void alignEngineNuc32AVX2
+     (const char* A, const char* B, long int N, long int M,
+      int break_len, int banding, unsigned int m_o,
+      DiagonalMatrix& Diag,
+      long int& FinishCt, long int& FinishCDi, bool& TargetReached)
+{
+  static constexpr int32_t MIN_S32  = -1000000000;
+  static constexpr int32_t OPEN_GAP = -10;
+  static constexpr int32_t CONT_GAP = -7;
+  static constexpr long int Dir     = Forward ? 1 : -1;
+
+  const int32_t max_diff = 3 * break_len;
+  int32_t high_score  = MIN_S32;
+  int32_t xhigh_score = MIN_S32;
+
+  long int Dl         = 2;
+  long int lbound     = 0;
+  long int rbound     = 0;
+  FinishCt            = 0;
+  FinishCDi           = 0;
+  long int xFinishCt  = 0;
+  long int xFinishCDi = 0;
+
+  double Dmid  = 0.5;
+  double Dband = banding / 2.0;
+  const long int L = N < M ? N : M;
+
+  Diag.clear();
+  {
+    auto& D0 = Diag.s32[0];
+    D0.ensure(1);
+    D0.lbound  = lbound;
+    D0.rbound  = rbound++;
+    D0.del[0]  = MIN_S32;
+    D0.ins[0]  = MIN_S32;
+    D0.mat[0]  = 0;
+    D0.maxv[0] = 0;
+    if(DoTraceback) {
+      Diag.diag_lbound.push_back(0);
+      Diag.diag_offset.push_back(0);
+      Diag.bt_pool.push_back(packBT(0, 0, START, MATCH));
+    }
+  }
+
+  const __m256i v_open = _mm256_set1_epi32(OPEN_GAP);
+  const __m256i v_cont = _mm256_set1_epi32(CONT_GAP);
+  const __m256i v_good = _mm256_set1_epi32(3);
+  const __m256i v_bad  = _mm256_set1_epi32(-7);
+  const __m256i v_DEL  = _mm256_set1_epi32(DELETE);
+  const __m256i v_INS  = _mm256_set1_epi32(INSERT);
+  const __m256i v_MAT  = _mm256_set1_epi32(MATCH);
+  const __m128i v_mask_upper = _mm_set1_epi8(static_cast<char>(0xDF));
+  const __m128i v_A = _mm_set1_epi8('A');
+  const __m128i v_C = _mm_set1_epi8('C');
+  const __m128i v_G = _mm_set1_epi8('G');
+  const __m128i v_T = _mm_set1_epi8('T');
+
+  long int Dct;
+  for(Dct = 1; Dct <= N + M && (Dct - FinishCt) <= break_len && lbound <= rbound; ++Dct) {
+    const long int Ds = rbound - lbound + 1;
+    auto& CurD = Diag.s32[Dct % 3];
+    CurD.ensure(static_cast<size_t>(Ds));
+    CurD.lbound = lbound;
+    CurD.rbound = rbound;
+
+    uint8_t* cur_bt = nullptr;
+    if(DoTraceback) {
+      Diag.diag_lbound.push_back(lbound);
+      const size_t off = Diag.bt_pool.size();
+      Diag.diag_offset.push_back(off);
+      Diag.bt_pool.resize(off + static_cast<size_t>(Ds));
+      cur_bt = Diag.bt_pool.data() + off;
+    }
+
+    int Iadj, Madj;
+    if(Dct <= N) {
+      Iadj = 0;
+      Madj = -1;
+    } else {
+      Iadj = 1;
+      Madj = (Dct == N + 1) ? 0 : 1;
+    }
+    const int Dadj = Iadj - 1;
+
+    const auto& PrevD    = Diag.s32[(Dct - 1) % 3];
+    const long int PDs   = PrevD.rbound - PrevD.lbound + 1;
+    const long int pdi0  = lbound + Dadj - PrevD.lbound;
+
+    const auto& PPrevD   = Diag.s32[(Dct >= 2 ? (Dct - 2) : 0) % 3];
+    const long int PPDs  = (Dct >= 2) ? (PPrevD.rbound - PPrevD.lbound + 1) : 0;
+    const long int ppdi0 = (Dct >= 2) ? (lbound + Madj - PPrevD.lbound) : 0;
+
+    if(m_o & FORCED_BIT)
+      high_score = MIN_S32;
+
+    const int32_t* p_del_arr  = PrevD.del.data();
+    const int32_t* p_ins_arr  = PrevD.ins.data();
+    const int32_t* p_mat_arr  = PrevD.mat.data();
+    const int32_t* pp_del_arr = PPrevD.del.data();
+    const int32_t* pp_ins_arr = PPrevD.ins.data();
+    const int32_t* pp_mat_arr = PPrevD.mat.data();
+
+    int32_t* c_del_arr = CurD.del.data();
+    int32_t* c_ins_arr = CurD.ins.data();
+    int32_t* c_mat_arr = CurD.mat.data();
+    int32_t* c_max_arr = CurD.maxv.data();
+
+    const long int a0 = (Dct <= N ? (Dct - lbound) : (N - lbound)) * Dir;
+    const long int b0 = (Dct <= N ? lbound : (Dct - N + lbound)) * Dir;
+
+    auto do_scalar = [&](long int Di) {
+      const long int pdi  = pdi0 + Di;
+      const long int ppdi = ppdi0 + Di;
+
+      int32_t dv = MIN_S32;
+      int du = 0;
+      if(pdi >= 0 && pdi < PDs) {
+        du = scoreEdit32(p_del_arr[pdi] + CONT_GAP,
+                         p_ins_arr[pdi] + OPEN_GAP,
+                         p_mat_arr[pdi] + OPEN_GAP, dv);
+      }
+
+      int32_t iv = MIN_S32;
+      int iu = 0;
+      const long int pdi_ins = pdi + 1;
+      if(pdi_ins >= 0 && pdi_ins < PDs) {
+        iu = scoreEdit32(p_del_arr[pdi_ins] + OPEN_GAP,
+                         p_ins_arr[pdi_ins] + CONT_GAP,
+                         p_mat_arr[pdi_ins] + OPEN_GAP, iv);
+      }
+
+      int32_t mv = MIN_S32;
+      int mu = 0;
+      if(Dct >= 2 && ppdi >= 0 && ppdi < PPDs) {
+        mu = scoreEdit32(pp_del_arr[ppdi], pp_ins_arr[ppdi], pp_mat_arr[ppdi], mv);
+        mv += scoreMatchNuc(static_cast<unsigned char>(A[a0 - Di * Dir]),
+                            static_cast<unsigned char>(B[b0 + Di * Dir]));
+      }
+
+      int32_t mxv;
+      const int mxe = scoreEdit32(dv, iv, mv, mxv);
+      c_del_arr[Di] = dv;
+      c_ins_arr[Di] = iv;
+      c_mat_arr[Di] = mv;
+      c_max_arr[Di] = mxv;
+      if(DoTraceback)
+        cur_bt[Di] = packBT(du, iu, mu, mxe);
+      return mxv;
+    };
+
+    int32_t diag_max = MIN_S32;
+    long int v_start = Ds;
+    long int v_end   = Ds;
+    if(Dct >= 2 && Ds >= 8) {
+      v_start = std::max<long int>(0, std::max<long int>(-pdi0, -ppdi0));
+      v_end   = std::min<long int>(Ds, std::min<long int>(PDs - 1 - pdi0, PPDs - ppdi0));
+      if(v_start > v_end) v_start = v_end = Ds;
+    }
+
+    long int Di = 0;
+    for(; Di < v_start; ++Di) {
+      int32_t v = do_scalar(Di);
+      if(v > diag_max) diag_max = v;
+    }
+
+    __m256i v_dmax = _mm256_set1_epi32(diag_max);
+    for(; Di + 8 <= v_end; Di += 8) {
+      const long int pdi  = pdi0 + Di;
+      const long int ppdi = ppdi0 + Di;
+
+      __m256i pd_del = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_del_arr + pdi)), v_cont);
+      __m256i pd_ins = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_ins_arr + pdi)), v_open);
+      __m256i pd_mat = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_mat_arr + pdi)), v_open);
+      __m256i d_m1   = _mm256_max_epi32(pd_del, pd_ins);
+      __m256i v_dv   = _mm256_max_epi32(d_m1, pd_mat);
+
+      __m256i pi_del = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_del_arr + pdi + 1)), v_open);
+      __m256i pi_ins = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_ins_arr + pdi + 1)), v_cont);
+      __m256i pi_mat = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_mat_arr + pdi + 1)), v_open);
+      __m256i i_m1   = _mm256_max_epi32(pi_del, pi_ins);
+      __m256i v_iv   = _mm256_max_epi32(i_m1, pi_mat);
+
+      __m256i pm_del = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp_del_arr + ppdi));
+      __m256i pm_ins = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp_ins_arr + ppdi));
+      __m256i pm_mat = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp_mat_arr + ppdi));
+      __m256i m_m1   = _mm256_max_epi32(pm_del, pm_ins);
+      __m256i v_mv   = _mm256_max_epi32(m_m1, pm_mat);
+
+      uint64_t raw_a, raw_b;
+      if(Forward) {
+        std::memcpy(&raw_a, A + a0 - Di - 7, 8);
+        raw_a = __builtin_bswap64(raw_a);
+        std::memcpy(&raw_b, B + b0 + Di, 8);
+      } else {
+        std::memcpy(&raw_a, A + a0 + Di, 8);
+        std::memcpy(&raw_b, B + b0 - Di - 7, 8);
+        raw_b = __builtin_bswap64(raw_b);
+      }
+      __m128i va      = _mm_cvtsi64_si128(static_cast<long long>(raw_a));
+      __m128i vb      = _mm_cvtsi64_si128(static_cast<long long>(raw_b));
+      __m128i ua      = _mm_and_si128(va, v_mask_upper);
+      __m128i ub      = _mm_and_si128(vb, v_mask_upper);
+      __m128i eq      = _mm_cmpeq_epi8(ua, ub);
+      __m128i is_acgt = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(ua, v_A), _mm_cmpeq_epi8(ua, v_C)),
+                                     _mm_or_si128(_mm_cmpeq_epi8(ua, v_G), _mm_cmpeq_epi8(ua, v_T)));
+      __m128i mm8     = _mm_and_si128(eq, is_acgt);
+      __m256i mm32    = _mm256_cvtepi8_epi32(mm8);
+      __m256i v_sc    = _mm256_blendv_epi8(v_bad, v_good, mm32);
+      v_mv = _mm256_add_epi32(v_mv, v_sc);
+
+      __m256i c_m1  = _mm256_max_epi32(v_dv, v_iv);
+      __m256i v_mxv = _mm256_max_epi32(c_m1, v_mv);
+      v_dmax = _mm256_max_epi32(v_dmax, v_mxv);
+
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(c_del_arr + Di), v_dv);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(c_ins_arr + Di), v_iv);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(c_mat_arr + Di), v_mv);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(c_max_arr + Di), v_mxv);
+
+      if(DoTraceback) {
+        __m256i d_c1 = _mm256_blendv_epi8(v_INS, v_DEL, _mm256_cmpgt_epi32(pd_del, pd_ins));
+        __m256i d_u  = _mm256_blendv_epi8(v_MAT, d_c1, _mm256_cmpgt_epi32(d_m1, pd_mat));
+
+        __m256i i_c1 = _mm256_blendv_epi8(v_INS, v_DEL, _mm256_cmpgt_epi32(pi_del, pi_ins));
+        __m256i i_u  = _mm256_blendv_epi8(v_MAT, i_c1, _mm256_cmpgt_epi32(i_m1, pi_mat));
+
+        __m256i m_c1 = _mm256_blendv_epi8(v_INS, v_DEL, _mm256_cmpgt_epi32(pm_del, pm_ins));
+        __m256i m_u  = _mm256_blendv_epi8(v_MAT, m_c1, _mm256_cmpgt_epi32(m_m1, pm_mat));
+
+        __m256i x_c1 = _mm256_blendv_epi8(v_INS, v_DEL, _mm256_cmpgt_epi32(v_dv, v_iv));
+        __m256i x_u  = _mm256_blendv_epi8(v_MAT, x_c1, _mm256_cmpgt_epi32(c_m1, v_mv));
+
+        __m256i bt32 = _mm256_or_si256(_mm256_or_si256(d_u, _mm256_slli_epi32(i_u, 2)),
+                                       _mm256_or_si256(_mm256_slli_epi32(m_u, 4), _mm256_slli_epi32(x_u, 6)));
+        __m128i lo32 = _mm256_castsi256_si128(bt32);
+        __m128i hi32 = _mm256_extracti128_si256(bt32, 1);
+        __m128i p16  = _mm_packus_epi32(lo32, hi32);
+        __m128i p8   = _mm_packus_epi16(p16, p16);
+        uint64_t out8 = static_cast<uint64_t>(_mm_cvtsi128_si64(p8));
+        std::memcpy(cur_bt + Di, &out8, 8);
+      }
+    }
+    {
+      __m128i m128 = _mm_max_epi32(_mm256_castsi256_si128(v_dmax), _mm256_extracti128_si256(v_dmax, 1));
+      m128 = _mm_max_epi32(m128, _mm_srli_si128(m128, 8));
+      m128 = _mm_max_epi32(m128, _mm_srli_si128(m128, 4));
+      diag_max = _mm_cvtsi128_si32(m128);
+    }
+
+    for(; Di < Ds; ++Di) {
+      int32_t v = do_scalar(Di);
+      if(v > diag_max) diag_max = v;
+    }
+
+    if(diag_max >= high_score) {
+      high_score = diag_max;
+      FinishCt   = Dct;
+      for(long int k = Ds - 1; k >= 0; --k) {
+        if(c_max_arr[k] == diag_max) {
+          FinishCDi = lbound + k;
+          break;
+        }
+      }
+    }
+
+    if((m_o & SEQEND_BIT) && Dct >= L) {
+      if(L == N) {
+        if(lbound == 0 && c_max_arr[0] >= xhigh_score) {
+          xhigh_score = c_max_arr[0];
+          xFinishCt   = Dct;
+          xFinishCDi  = 0;
+        }
+      } else {
+        if(rbound == M && c_max_arr[M - lbound] >= xhigh_score) {
+          xhigh_score = c_max_arr[M - lbound];
+          xFinishCt   = Dct;
+          xFinishCDi  = M;
+        }
+      }
+    }
+
+    const int64_t trim_thresh = static_cast<int64_t>(high_score) - max_diff;
+    for(long int k = 0; k < Ds; ++k) {
+      if(static_cast<int64_t>(c_max_arr[k]) < trim_thresh)
+        lbound++;
+      else
+        break;
+    }
+    for(long int k = Ds - 1; k >= 0; --k) {
+      if(static_cast<int64_t>(c_max_arr[k]) < trim_thresh)
+        rbound--;
+      else
+        break;
+    }
+
+    if(Dct < N && Dct < M) {
+      Dl++; rbound++; Dmid = (Dct + 1) / 2.0;
+    } else if(Dct >= N && Dct >= M) {
+      Dl--; lbound--; Dmid = N - (Dct + 1) / 2.0;
+    } else if(Dct >= N) {
+      lbound--; Dmid = N - (Dct + 1) / 2.0;
+    } else {
+      rbound++; Dmid = (Dct + 1) / 2.0;
+    }
+
+    if(Dband > 0) {
+      long int tlb = static_cast<long int>(ceil(Dmid - Dband));
+      if(lbound < tlb) lbound = tlb;
+      long int trb = static_cast<long int>(floor(Dmid + Dband));
+      if(rbound > trb) rbound = trb;
+    }
+
+    if(lbound < 0) lbound = 0;
+    if(rbound >= Dl) rbound = Dl - 1;
+  }
+  Dct--;
+
+  TargetReached = false;
+  if(Dct == N + M) {
+    if((~m_o & OPTIMAL_BIT) || (m_o & SEQEND_BIT)) {
+      TargetReached = true;
+      FinishCt      = N + M;
+      FinishCDi     = 0;
+    } else if(FinishCt == Dct) {
+      TargetReached = true;
+    }
+  } else if((m_o & SEQEND_BIT) && xFinishCt != 0) {
+    FinishCt  = xFinishCt;
+    FinishCDi = xFinishCDi;
+  }
+}
+
+// 8-lane int16_t SSE4.1 anti-diagonal engine for NUCLEOTIDE non-forced alignments
+template<bool DoTraceback, bool Forward>
+__attribute__((target("sse4.1")))
+static void alignEngineNuc16SSE41
+     (const char* A, const char* B, long int N, long int M,
+      int break_len, int banding, unsigned int m_o,
+      DiagonalMatrix& Diag,
+      long int& FinishCt, long int& FinishCDi, bool& TargetReached)
+{
+  static constexpr int16_t MIN_S16  = -25000;
+  static constexpr int16_t OPEN_GAP = -10;
+  static constexpr int16_t CONT_GAP = -7;
+  static constexpr int16_t GOOD_S   = 3;
+  static constexpr int16_t BAD_S    = -7;
+  static constexpr long int Dir     = Forward ? 1 : -1;
+
+  int32_t high_score  = MIN_S16;
+  int32_t xhigh_score = MIN_S16;
+  const int32_t max_diff = 3 * break_len;
+
+  long int Dl         = 2;
+  long int lbound     = 0;
+  long int rbound     = 0;
+  FinishCt            = 0;
+  FinishCDi           = 0;
+  long int xFinishCt  = 0;
+  long int xFinishCDi = 0;
+
+  double Dmid  = 0.5;
+  double Dband = banding / 2.0;
+  const long int L = N < M ? N : M;
+
+  Diag.clear();
+  {
+    auto& D0 = Diag.s16[0];
+    D0.ensure(1);
+    D0.lbound  = lbound;
+    D0.rbound  = rbound++;
+    D0.del[0]  = MIN_S16;
+    D0.ins[0]  = MIN_S16;
+    D0.mat[0]  = 0;
+    D0.maxv[0] = 0;
+    if(DoTraceback) {
+      Diag.diag_lbound.push_back(0);
+      Diag.diag_offset.push_back(0);
+      Diag.bt_pool.push_back(packBT(0, 0, START, MATCH));
+    }
+  }
+
+  const __m128i v_open = _mm_set1_epi16(OPEN_GAP);
+  const __m128i v_cont = _mm_set1_epi16(CONT_GAP);
+  const __m128i v_good = _mm_set1_epi16(GOOD_S);
+  const __m128i v_bad  = _mm_set1_epi16(BAD_S);
+  const __m128i v_DEL  = _mm_set1_epi16(DELETE);
+  const __m128i v_INS  = _mm_set1_epi16(INSERT);
+  const __m128i v_MAT  = _mm_set1_epi16(MATCH);
+  const __m128i v_mask_upper = _mm_set1_epi8(static_cast<char>(0xDF));
+  const __m128i v_A = _mm_set1_epi8('A');
+  const __m128i v_C = _mm_set1_epi8('C');
+  const __m128i v_G = _mm_set1_epi8('G');
+  const __m128i v_T = _mm_set1_epi8('T');
+
+  long int Dct;
+  for(Dct = 1; Dct <= N + M && (Dct - FinishCt) <= break_len && lbound <= rbound; ++Dct) {
+    const long int Ds = rbound - lbound + 1;
+    auto& CurD = Diag.s16[Dct % 3];
+    CurD.ensure(static_cast<size_t>(Ds));
+    CurD.lbound = lbound;
+    CurD.rbound = rbound;
+
+    uint8_t* cur_bt = nullptr;
+    if(DoTraceback) {
+      Diag.diag_lbound.push_back(lbound);
+      const size_t off = Diag.bt_pool.size();
+      Diag.diag_offset.push_back(off);
+      Diag.bt_pool.resize(off + static_cast<size_t>(Ds));
+      cur_bt = Diag.bt_pool.data() + off;
+    }
+
+    int Iadj, Madj;
+    if(Dct <= N) {
+      Iadj = 0;
+      Madj = -1;
+    } else {
+      Iadj = 1;
+      Madj = (Dct == N + 1) ? 0 : 1;
+    }
+    const int Dadj = Iadj - 1;
+
+    const auto& PrevD    = Diag.s16[(Dct - 1) % 3];
+    const long int PDs   = PrevD.rbound - PrevD.lbound + 1;
+    const long int pdi0  = lbound + Dadj - PrevD.lbound;
+
+    const auto& PPrevD   = Diag.s16[(Dct >= 2 ? (Dct - 2) : 0) % 3];
+    const long int PPDs  = (Dct >= 2) ? (PPrevD.rbound - PPrevD.lbound + 1) : 0;
+    const long int ppdi0 = (Dct >= 2) ? (lbound + Madj - PPrevD.lbound) : 0;
+
+    const int16_t* p_del_arr  = PrevD.del.data();
+    const int16_t* p_ins_arr  = PrevD.ins.data();
+    const int16_t* p_mat_arr  = PrevD.mat.data();
+    const int16_t* pp_del_arr = PPrevD.del.data();
+    const int16_t* pp_ins_arr = PPrevD.ins.data();
+    const int16_t* pp_mat_arr = PPrevD.mat.data();
+
+    int16_t* c_del_arr = CurD.del.data();
+    int16_t* c_ins_arr = CurD.ins.data();
+    int16_t* c_mat_arr = CurD.mat.data();
+    int16_t* c_max_arr = CurD.maxv.data();
+
+    const long int a0 = (Dct <= N ? (Dct - lbound) : (N - lbound)) * Dir;
+    const long int b0 = (Dct <= N ? lbound : (Dct - N + lbound)) * Dir;
+
+    auto do_scalar = [&](long int Di) {
+      const long int pdi  = pdi0 + Di;
+      const long int ppdi = ppdi0 + Di;
+
+      int16_t dv = MIN_S16;
+      int du = 0;
+      if(pdi >= 0 && pdi < PDs) {
+        int16_t d0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_del_arr[pdi]) + CONT_GAP));
+        int16_t i0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_ins_arr[pdi]) + OPEN_GAP));
+        int16_t m0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_mat_arr[pdi]) + OPEN_GAP));
+        du = scoreEdit16(d0, i0, m0, dv);
+      }
+
+      int16_t iv = MIN_S16;
+      int iu = 0;
+      const long int pdi_ins = pdi + 1;
+      if(pdi_ins >= 0 && pdi_ins < PDs) {
+        int16_t d0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_del_arr[pdi_ins]) + OPEN_GAP));
+        int16_t i0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_ins_arr[pdi_ins]) + CONT_GAP));
+        int16_t m0 = static_cast<int16_t>(std::max<int32_t>(-32768, int32_t(p_mat_arr[pdi_ins]) + OPEN_GAP));
+        iu = scoreEdit16(d0, i0, m0, iv);
+      }
+
+      int16_t mv = MIN_S16;
+      int mu = 0;
+      if(Dct >= 2 && ppdi >= 0 && ppdi < PPDs) {
+        mu = scoreEdit16(pp_del_arr[ppdi], pp_ins_arr[ppdi], pp_mat_arr[ppdi], mv);
+        const int32_t sc = scoreMatchNuc(static_cast<unsigned char>(A[a0 - Di * Dir]),
+                                         static_cast<unsigned char>(B[b0 + Di * Dir]));
+        mv = static_cast<int16_t>(std::clamp<int32_t>(int32_t(mv) + sc, -32768, 32767));
+      }
+
+      int16_t mxv;
+      const int mxe = scoreEdit16(dv, iv, mv, mxv);
+      c_del_arr[Di] = dv;
+      c_ins_arr[Di] = iv;
+      c_mat_arr[Di] = mv;
+      c_max_arr[Di] = mxv;
+      if(DoTraceback)
+        cur_bt[Di] = packBT(du, iu, mu, mxe);
+      return mxv;
+    };
+
+    int16_t diag_max = MIN_S16;
+    long int v_start = Ds;
+    long int v_end   = Ds;
+    if(Dct >= 2 && Ds >= 8) {
+      v_start = std::max<long int>(0, std::max<long int>(-pdi0, -ppdi0));
+      v_end   = std::min<long int>(Ds, std::min<long int>(PDs - 1 - pdi0, PPDs - ppdi0));
+      if(v_start > v_end) v_start = v_end = Ds;
+    }
+
+    long int Di = 0;
+    for(; Di < v_start; ++Di) {
+      int16_t v = do_scalar(Di);
+      if(v > diag_max) diag_max = v;
+    }
+
+    __m128i v_dmax = _mm_set1_epi16(diag_max);
+    for(; Di + 8 <= v_end; Di += 8) {
+      const long int pdi  = pdi0 + Di;
+      const long int ppdi = ppdi0 + Di;
+
+      __m128i pd_del = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_del_arr + pdi)), v_cont);
+      __m128i pd_ins = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_ins_arr + pdi)), v_open);
+      __m128i pd_mat = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_mat_arr + pdi)), v_open);
+      __m128i d_m1   = _mm_max_epi16(pd_del, pd_ins);
+      __m128i v_dv   = _mm_max_epi16(d_m1, pd_mat);
+
+      __m128i pi_del = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_del_arr + pdi + 1)), v_open);
+      __m128i pi_ins = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_ins_arr + pdi + 1)), v_cont);
+      __m128i pi_mat = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_mat_arr + pdi + 1)), v_open);
+      __m128i i_m1   = _mm_max_epi16(pi_del, pi_ins);
+      __m128i v_iv   = _mm_max_epi16(i_m1, pi_mat);
+
+      __m128i pm_del = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pp_del_arr + ppdi));
+      __m128i pm_ins = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pp_ins_arr + ppdi));
+      __m128i pm_mat = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pp_mat_arr + ppdi));
+      __m128i m_m1   = _mm_max_epi16(pm_del, pm_ins);
+      __m128i v_mv   = _mm_max_epi16(m_m1, pm_mat);
+
+      uint64_t raw_a, raw_b;
+      if(Forward) {
+        std::memcpy(&raw_a, A + a0 - Di - 7, 8);
+        raw_a = __builtin_bswap64(raw_a);
+        std::memcpy(&raw_b, B + b0 + Di, 8);
+      } else {
+        std::memcpy(&raw_a, A + a0 + Di, 8);
+        std::memcpy(&raw_b, B + b0 - Di - 7, 8);
+        raw_b = __builtin_bswap64(raw_b);
+      }
+      __m128i va      = _mm_cvtsi64_si128(static_cast<long long>(raw_a));
+      __m128i vb      = _mm_cvtsi64_si128(static_cast<long long>(raw_b));
+      __m128i ua      = _mm_and_si128(va, v_mask_upper);
+      __m128i ub      = _mm_and_si128(vb, v_mask_upper);
+      __m128i eq      = _mm_cmpeq_epi8(ua, ub);
+      __m128i is_acgt = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(ua, v_A), _mm_cmpeq_epi8(ua, v_C)),
+                                     _mm_or_si128(_mm_cmpeq_epi8(ua, v_G), _mm_cmpeq_epi8(ua, v_T)));
+      __m128i mm8     = _mm_and_si128(eq, is_acgt);
+      __m128i mm16    = _mm_cvtepi8_epi16(mm8);
+      __m128i v_sc    = _mm_blendv_epi8(v_bad, v_good, mm16);
+      v_mv = _mm_adds_epi16(v_mv, v_sc);
+
+      __m128i c_m1  = _mm_max_epi16(v_dv, v_iv);
+      __m128i v_mxv = _mm_max_epi16(c_m1, v_mv);
+      v_dmax = _mm_max_epi16(v_dmax, v_mxv);
+
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(c_del_arr + Di), v_dv);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(c_ins_arr + Di), v_iv);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(c_mat_arr + Di), v_mv);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(c_max_arr + Di), v_mxv);
+
+      if(DoTraceback) {
+        __m128i d_c1 = _mm_blendv_epi8(v_INS, v_DEL, _mm_cmpgt_epi16(pd_del, pd_ins));
+        __m128i d_u  = _mm_blendv_epi8(v_MAT, d_c1, _mm_cmpgt_epi16(d_m1, pd_mat));
+
+        __m128i i_c1 = _mm_blendv_epi8(v_INS, v_DEL, _mm_cmpgt_epi16(pi_del, pi_ins));
+        __m128i i_u  = _mm_blendv_epi8(v_MAT, i_c1, _mm_cmpgt_epi16(i_m1, pi_mat));
+
+        __m128i m_c1 = _mm_blendv_epi8(v_INS, v_DEL, _mm_cmpgt_epi16(pm_del, pm_ins));
+        __m128i m_u  = _mm_blendv_epi8(v_MAT, m_c1, _mm_cmpgt_epi16(m_m1, pm_mat));
+
+        __m128i x_c1 = _mm_blendv_epi8(v_INS, v_DEL, _mm_cmpgt_epi16(v_dv, v_iv));
+        __m128i x_u  = _mm_blendv_epi8(v_MAT, x_c1, _mm_cmpgt_epi16(c_m1, v_mv));
+
+        __m128i bt16 = _mm_or_si128(_mm_or_si128(d_u, _mm_slli_epi16(i_u, 2)),
+                                    _mm_or_si128(_mm_slli_epi16(m_u, 4), _mm_slli_epi16(x_u, 6)));
+        __m128i bt8  = _mm_packus_epi16(bt16, bt16);
+        uint64_t out8 = static_cast<uint64_t>(_mm_cvtsi128_si64(bt8));
+        std::memcpy(cur_bt + Di, &out8, 8);
+      }
+    }
+    {
+      __m128i m128 = v_dmax;
+      m128 = _mm_max_epi16(m128, _mm_srli_si128(m128, 8));
+      m128 = _mm_max_epi16(m128, _mm_srli_si128(m128, 4));
+      m128 = _mm_max_epi16(m128, _mm_srli_si128(m128, 2));
+      diag_max = static_cast<int16_t>(_mm_extract_epi16(m128, 0));
+    }
+
+    for(; Di < Ds; ++Di) {
+      int16_t v = do_scalar(Di);
+      if(v > diag_max) diag_max = v;
+    }
+
+    if(static_cast<int32_t>(diag_max) >= high_score) {
+      high_score = diag_max;
+      FinishCt   = Dct;
+      for(long int k = Ds - 1; k >= 0; --k) {
+        if(c_max_arr[k] == diag_max) {
+          FinishCDi = lbound + k;
+          break;
+        }
+      }
+    }
+
+    if((m_o & SEQEND_BIT) && Dct >= L) {
+      if(L == N) {
+        if(lbound == 0 && c_max_arr[0] >= xhigh_score) {
+          xhigh_score = c_max_arr[0];
+          xFinishCt   = Dct;
+          xFinishCDi  = 0;
+        }
+      } else {
+        if(rbound == M && c_max_arr[M - lbound] >= xhigh_score) {
+          xhigh_score = c_max_arr[M - lbound];
+          xFinishCt   = Dct;
+          xFinishCDi  = M;
+        }
+      }
+    }
+
+    const int32_t trim_thresh = high_score - max_diff;
+    for(long int k = 0; k < Ds; ++k) {
+      if(static_cast<int32_t>(c_max_arr[k]) < trim_thresh)
+        lbound++;
+      else
+        break;
+    }
+    for(long int k = Ds - 1; k >= 0; --k) {
+      if(static_cast<int32_t>(c_max_arr[k]) < trim_thresh)
+        rbound--;
+      else
+        break;
+    }
+
+    if(Dct < N && Dct < M) {
+      Dl++; rbound++; Dmid = (Dct + 1) / 2.0;
+    } else if(Dct >= N && Dct >= M) {
+      Dl--; lbound--; Dmid = N - (Dct + 1) / 2.0;
+    } else if(Dct >= N) {
+      lbound--; Dmid = N - (Dct + 1) / 2.0;
+    } else {
+      rbound++; Dmid = (Dct + 1) / 2.0;
+    }
+
+    if(Dband > 0) {
+      long int tlb = static_cast<long int>(ceil(Dmid - Dband));
+      if(lbound < tlb) lbound = tlb;
+      long int trb = static_cast<long int>(floor(Dmid + Dband));
+      if(rbound > trb) rbound = trb;
+    }
+
+    if(lbound < 0) lbound = 0;
+    if(rbound >= Dl) rbound = Dl - 1;
+  }
+  Dct--;
+
+  TargetReached = false;
+  if(Dct == N + M) {
+    if((~m_o & OPTIMAL_BIT) || (m_o & SEQEND_BIT)) {
+      TargetReached = true;
+      FinishCt      = N + M;
+      FinishCDi     = 0;
+    } else if(FinishCt == Dct) {
+      TargetReached = true;
+    }
+  } else if((m_o & SEQEND_BIT) && xFinishCt != 0) {
+    FinishCt  = xFinishCt;
+    FinishCDi = xFinishCDi;
+  }
+}
+
+// 4-lane int32_t SSE4.1 anti-diagonal engine for NUCLEOTIDE alignments (including FORCED_BIT)
+template<bool DoTraceback, bool Forward>
+__attribute__((target("sse4.1")))
+static void alignEngineNuc32SSE41
+     (const char* A, const char* B, long int N, long int M,
+      int break_len, int banding, unsigned int m_o,
+      DiagonalMatrix& Diag,
+      long int& FinishCt, long int& FinishCDi, bool& TargetReached)
+{
+  static constexpr int32_t MIN_S32  = -1000000000;
+  static constexpr int32_t OPEN_GAP = -10;
+  static constexpr int32_t CONT_GAP = -7;
+  static constexpr long int Dir     = Forward ? 1 : -1;
+
+  const int32_t max_diff = 3 * break_len;
+  int32_t high_score  = MIN_S32;
+  int32_t xhigh_score = MIN_S32;
+
+  long int Dl         = 2;
+  long int lbound     = 0;
+  long int rbound     = 0;
+  FinishCt            = 0;
+  FinishCDi           = 0;
+  long int xFinishCt  = 0;
+  long int xFinishCDi = 0;
+
+  double Dmid  = 0.5;
+  double Dband = banding / 2.0;
+  const long int L = N < M ? N : M;
+
+  Diag.clear();
+  {
+    auto& D0 = Diag.s32[0];
+    D0.ensure(1);
+    D0.lbound  = lbound;
+    D0.rbound  = rbound++;
+    D0.del[0]  = MIN_S32;
+    D0.ins[0]  = MIN_S32;
+    D0.mat[0]  = 0;
+    D0.maxv[0] = 0;
+    if(DoTraceback) {
+      Diag.diag_lbound.push_back(0);
+      Diag.diag_offset.push_back(0);
+      Diag.bt_pool.push_back(packBT(0, 0, START, MATCH));
+    }
+  }
+
+  const __m128i v_open = _mm_set1_epi32(OPEN_GAP);
+  const __m128i v_cont = _mm_set1_epi32(CONT_GAP);
+  const __m128i v_good = _mm_set1_epi32(3);
+  const __m128i v_bad  = _mm_set1_epi32(-7);
+  const __m128i v_DEL  = _mm_set1_epi32(DELETE);
+  const __m128i v_INS  = _mm_set1_epi32(INSERT);
+  const __m128i v_MAT  = _mm_set1_epi32(MATCH);
+  const __m128i v_mask_upper = _mm_set1_epi8(static_cast<char>(0xDF));
+  const __m128i v_A = _mm_set1_epi8('A');
+  const __m128i v_C = _mm_set1_epi8('C');
+  const __m128i v_G = _mm_set1_epi8('G');
+  const __m128i v_T = _mm_set1_epi8('T');
+
+  long int Dct;
+  for(Dct = 1; Dct <= N + M && (Dct - FinishCt) <= break_len && lbound <= rbound; ++Dct) {
+    const long int Ds = rbound - lbound + 1;
+    auto& CurD = Diag.s32[Dct % 3];
+    CurD.ensure(static_cast<size_t>(Ds));
+    CurD.lbound = lbound;
+    CurD.rbound = rbound;
+
+    uint8_t* cur_bt = nullptr;
+    if(DoTraceback) {
+      Diag.diag_lbound.push_back(lbound);
+      const size_t off = Diag.bt_pool.size();
+      Diag.diag_offset.push_back(off);
+      Diag.bt_pool.resize(off + static_cast<size_t>(Ds));
+      cur_bt = Diag.bt_pool.data() + off;
+    }
+
+    int Iadj, Madj;
+    if(Dct <= N) {
+      Iadj = 0;
+      Madj = -1;
+    } else {
+      Iadj = 1;
+      Madj = (Dct == N + 1) ? 0 : 1;
+    }
+    const int Dadj = Iadj - 1;
+
+    const auto& PrevD    = Diag.s32[(Dct - 1) % 3];
+    const long int PDs   = PrevD.rbound - PrevD.lbound + 1;
+    const long int pdi0  = lbound + Dadj - PrevD.lbound;
+
+    const auto& PPrevD   = Diag.s32[(Dct >= 2 ? (Dct - 2) : 0) % 3];
+    const long int PPDs  = (Dct >= 2) ? (PPrevD.rbound - PPrevD.lbound + 1) : 0;
+    const long int ppdi0 = (Dct >= 2) ? (lbound + Madj - PPrevD.lbound) : 0;
+
+    if(m_o & FORCED_BIT)
+      high_score = MIN_S32;
+
+    const int32_t* p_del_arr  = PrevD.del.data();
+    const int32_t* p_ins_arr  = PrevD.ins.data();
+    const int32_t* p_mat_arr  = PrevD.mat.data();
+    const int32_t* pp_del_arr = PPrevD.del.data();
+    const int32_t* pp_ins_arr = PPrevD.ins.data();
+    const int32_t* pp_mat_arr = PPrevD.mat.data();
+
+    int32_t* c_del_arr = CurD.del.data();
+    int32_t* c_ins_arr = CurD.ins.data();
+    int32_t* c_mat_arr = CurD.mat.data();
+    int32_t* c_max_arr = CurD.maxv.data();
+
+    const long int a0 = (Dct <= N ? (Dct - lbound) : (N - lbound)) * Dir;
+    const long int b0 = (Dct <= N ? lbound : (Dct - N + lbound)) * Dir;
+
+    auto do_scalar = [&](long int Di) {
+      const long int pdi  = pdi0 + Di;
+      const long int ppdi = ppdi0 + Di;
+
+      int32_t dv = MIN_S32;
+      int du = 0;
+      if(pdi >= 0 && pdi < PDs) {
+        du = scoreEdit32(p_del_arr[pdi] + CONT_GAP,
+                         p_ins_arr[pdi] + OPEN_GAP,
+                         p_mat_arr[pdi] + OPEN_GAP, dv);
+      }
+
+      int32_t iv = MIN_S32;
+      int iu = 0;
+      const long int pdi_ins = pdi + 1;
+      if(pdi_ins >= 0 && pdi_ins < PDs) {
+        iu = scoreEdit32(p_del_arr[pdi_ins] + OPEN_GAP,
+                         p_ins_arr[pdi_ins] + CONT_GAP,
+                         p_mat_arr[pdi_ins] + OPEN_GAP, iv);
+      }
+
+      int32_t mv = MIN_S32;
+      int mu = 0;
+      if(Dct >= 2 && ppdi >= 0 && ppdi < PPDs) {
+        mu = scoreEdit32(pp_del_arr[ppdi], pp_ins_arr[ppdi], pp_mat_arr[ppdi], mv);
+        mv += scoreMatchNuc(static_cast<unsigned char>(A[a0 - Di * Dir]),
+                            static_cast<unsigned char>(B[b0 + Di * Dir]));
+      }
+
+      int32_t mxv;
+      const int mxe = scoreEdit32(dv, iv, mv, mxv);
+      c_del_arr[Di] = dv;
+      c_ins_arr[Di] = iv;
+      c_mat_arr[Di] = mv;
+      c_max_arr[Di] = mxv;
+      if(DoTraceback)
+        cur_bt[Di] = packBT(du, iu, mu, mxe);
+      return mxv;
+    };
+
+    int32_t diag_max = MIN_S32;
+    long int v_start = Ds;
+    long int v_end   = Ds;
+    if(Dct >= 2 && Ds >= 4) {
+      v_start = std::max<long int>(0, std::max<long int>(-pdi0, -ppdi0));
+      v_end   = std::min<long int>(Ds, std::min<long int>(PDs - 1 - pdi0, PPDs - ppdi0));
+      if(v_start > v_end) v_start = v_end = Ds;
+    }
+
+    long int Di = 0;
+    for(; Di < v_start; ++Di) {
+      int32_t v = do_scalar(Di);
+      if(v > diag_max) diag_max = v;
+    }
+
+    __m128i v_dmax = _mm_set1_epi32(diag_max);
+    for(; Di + 4 <= v_end; Di += 4) {
+      const long int pdi  = pdi0 + Di;
+      const long int ppdi = ppdi0 + Di;
+
+      __m128i pd_del = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_del_arr + pdi)), v_cont);
+      __m128i pd_ins = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_ins_arr + pdi)), v_open);
+      __m128i pd_mat = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_mat_arr + pdi)), v_open);
+      __m128i d_m1   = _mm_max_epi32(pd_del, pd_ins);
+      __m128i v_dv   = _mm_max_epi32(d_m1, pd_mat);
+
+      __m128i pi_del = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_del_arr + pdi + 1)), v_open);
+      __m128i pi_ins = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_ins_arr + pdi + 1)), v_cont);
+      __m128i pi_mat = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p_mat_arr + pdi + 1)), v_open);
+      __m128i i_m1   = _mm_max_epi32(pi_del, pi_ins);
+      __m128i v_iv   = _mm_max_epi32(i_m1, pi_mat);
+
+      __m128i pm_del = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pp_del_arr + ppdi));
+      __m128i pm_ins = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pp_ins_arr + ppdi));
+      __m128i pm_mat = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pp_mat_arr + ppdi));
+      __m128i m_m1   = _mm_max_epi32(pm_del, pm_ins);
+      __m128i v_mv   = _mm_max_epi32(m_m1, pm_mat);
+
+      uint32_t raw_a, raw_b;
+      if(Forward) {
+        std::memcpy(&raw_a, A + a0 - Di - 3, 4);
+        raw_a = __builtin_bswap32(raw_a);
+        std::memcpy(&raw_b, B + b0 + Di, 4);
+      } else {
+        std::memcpy(&raw_a, A + a0 + Di, 4);
+        std::memcpy(&raw_b, B + b0 - Di - 3, 4);
+        raw_b = __builtin_bswap32(raw_b);
+      }
+      __m128i va      = _mm_cvtsi32_si128(static_cast<int>(raw_a));
+      __m128i vb      = _mm_cvtsi32_si128(static_cast<int>(raw_b));
+      __m128i ua      = _mm_and_si128(va, v_mask_upper);
+      __m128i ub      = _mm_and_si128(vb, v_mask_upper);
+      __m128i eq      = _mm_cmpeq_epi8(ua, ub);
+      __m128i is_acgt = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(ua, v_A), _mm_cmpeq_epi8(ua, v_C)),
+                                     _mm_or_si128(_mm_cmpeq_epi8(ua, v_G), _mm_cmpeq_epi8(ua, v_T)));
+      __m128i mm8     = _mm_and_si128(eq, is_acgt);
+      __m128i mm32    = _mm_cvtepi8_epi32(mm8);
+      __m128i v_sc    = _mm_blendv_epi8(v_bad, v_good, mm32);
+      v_mv = _mm_add_epi32(v_mv, v_sc);
+
+      __m128i c_m1  = _mm_max_epi32(v_dv, v_iv);
+      __m128i v_mxv = _mm_max_epi32(c_m1, v_mv);
+      v_dmax = _mm_max_epi32(v_dmax, v_mxv);
+
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(c_del_arr + Di), v_dv);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(c_ins_arr + Di), v_iv);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(c_mat_arr + Di), v_mv);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(c_max_arr + Di), v_mxv);
+
+      if(DoTraceback) {
+        __m128i d_c1 = _mm_blendv_epi8(v_INS, v_DEL, _mm_cmpgt_epi32(pd_del, pd_ins));
+        __m128i d_u  = _mm_blendv_epi8(v_MAT, d_c1, _mm_cmpgt_epi32(d_m1, pd_mat));
+
+        __m128i i_c1 = _mm_blendv_epi8(v_INS, v_DEL, _mm_cmpgt_epi32(pi_del, pi_ins));
+        __m128i i_u  = _mm_blendv_epi8(v_MAT, i_c1, _mm_cmpgt_epi32(i_m1, pi_mat));
+
+        __m128i m_c1 = _mm_blendv_epi8(v_INS, v_DEL, _mm_cmpgt_epi32(pm_del, pm_ins));
+        __m128i m_u  = _mm_blendv_epi8(v_MAT, m_c1, _mm_cmpgt_epi32(m_m1, pm_mat));
+
+        __m128i x_c1 = _mm_blendv_epi8(v_INS, v_DEL, _mm_cmpgt_epi32(v_dv, v_iv));
+        __m128i x_u  = _mm_blendv_epi8(v_MAT, x_c1, _mm_cmpgt_epi32(c_m1, v_mv));
+
+        __m128i bt32 = _mm_or_si128(_mm_or_si128(d_u, _mm_slli_epi32(i_u, 2)),
+                                    _mm_or_si128(_mm_slli_epi32(m_u, 4), _mm_slli_epi32(x_u, 6)));
+        __m128i p16  = _mm_packus_epi32(bt32, bt32);
+        __m128i p8   = _mm_packus_epi16(p16, p16);
+        uint32_t out4 = static_cast<uint32_t>(_mm_cvtsi128_si32(p8));
+        std::memcpy(cur_bt + Di, &out4, 4);
+      }
+    }
+    {
+      __m128i m128 = v_dmax;
+      m128 = _mm_max_epi32(m128, _mm_srli_si128(m128, 8));
+      m128 = _mm_max_epi32(m128, _mm_srli_si128(m128, 4));
+      diag_max = _mm_cvtsi128_si32(m128);
+    }
+
+    for(; Di < Ds; ++Di) {
+      int32_t v = do_scalar(Di);
+      if(v > diag_max) diag_max = v;
+    }
+
+    if(diag_max >= high_score) {
+      high_score = diag_max;
+      FinishCt   = Dct;
+      for(long int k = Ds - 1; k >= 0; --k) {
+        if(c_max_arr[k] == diag_max) {
+          FinishCDi = lbound + k;
+          break;
+        }
+      }
+    }
+
+    if((m_o & SEQEND_BIT) && Dct >= L) {
+      if(L == N) {
+        if(lbound == 0 && c_max_arr[0] >= xhigh_score) {
+          xhigh_score = c_max_arr[0];
+          xFinishCt   = Dct;
+          xFinishCDi  = 0;
+        }
+      } else {
+        if(rbound == M && c_max_arr[M - lbound] >= xhigh_score) {
+          xhigh_score = c_max_arr[M - lbound];
+          xFinishCt   = Dct;
+          xFinishCDi  = M;
+        }
+      }
+    }
+
+    const int64_t trim_thresh = static_cast<int64_t>(high_score) - max_diff;
+    for(long int k = 0; k < Ds; ++k) {
+      if(static_cast<int64_t>(c_max_arr[k]) < trim_thresh)
+        lbound++;
+      else
+        break;
+    }
+    for(long int k = Ds - 1; k >= 0; --k) {
+      if(static_cast<int64_t>(c_max_arr[k]) < trim_thresh)
+        rbound--;
+      else
+        break;
+    }
+
+    if(Dct < N && Dct < M) {
+      Dl++; rbound++; Dmid = (Dct + 1) / 2.0;
+    } else if(Dct >= N && Dct >= M) {
+      Dl--; lbound--; Dmid = N - (Dct + 1) / 2.0;
+    } else if(Dct >= N) {
+      lbound--; Dmid = N - (Dct + 1) / 2.0;
+    } else {
+      rbound++; Dmid = (Dct + 1) / 2.0;
+    }
+
+    if(Dband > 0) {
+      long int tlb = static_cast<long int>(ceil(Dmid - Dband));
+      if(lbound < tlb) lbound = tlb;
+      long int trb = static_cast<long int>(floor(Dmid + Dband));
+      if(rbound > trb) rbound = trb;
+    }
+
+    if(lbound < 0) lbound = 0;
+    if(rbound >= Dl) rbound = Dl - 1;
+  }
+  Dct--;
+
+  TargetReached = false;
+  if(Dct == N + M) {
+    if((~m_o & OPTIMAL_BIT) || (m_o & SEQEND_BIT)) {
+      TargetReached = true;
+      FinishCt      = N + M;
+      FinishCDi     = 0;
+    } else if(FinishCt == Dct) {
+      TargetReached = true;
+    }
+  } else if((m_o & SEQEND_BIT) && xFinishCt != 0) {
+    FinishCt  = xFinishCt;
+    FinishCDi = xFinishCDi;
+  }
+}
+#endif // MUMMER_USE_X86_SIMD
+
 // General 32-bit SoA anti-diagonal engine (with 4-lane int32x4_t NEON for NUCLEOTIDE,
 // and fast scalar fallback for BLOSUM / non-ARM64). Handles all modes including FORCED_BIT.
 template<bool DoTraceback, bool Forward, bool IsNucleotide>
@@ -843,6 +2193,47 @@ bool aligner::_alignEngine
         alignEngineNuc16NEON<false, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
       else
         alignEngineNuc16NEON<false, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+    }
+  } else
+#elif MUMMER_USE_X86_SIMD
+  static const int x86_simd = detectX86Simd();
+  const bool use_s16 = is_nuc && !(m_o & FORCED_BIT) &&
+                       std::min(N, M) <= 9000 && _break_len <= 1000;
+  if(is_nuc && x86_simd >= 2) {
+    if(use_s16) {
+      if(do_tb) {
+        if(forward) alignEngineNuc16AVX2<true, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+        else        alignEngineNuc16AVX2<true, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+      } else {
+        if(forward) alignEngineNuc16AVX2<false, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+        else        alignEngineNuc16AVX2<false, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+      }
+    } else {
+      if(do_tb) {
+        if(forward) alignEngineNuc32AVX2<true, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+        else        alignEngineNuc32AVX2<true, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+      } else {
+        if(forward) alignEngineNuc32AVX2<false, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+        else        alignEngineNuc32AVX2<false, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+      }
+    }
+  } else if(is_nuc && x86_simd >= 1) {
+    if(use_s16) {
+      if(do_tb) {
+        if(forward) alignEngineNuc16SSE41<true, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+        else        alignEngineNuc16SSE41<true, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+      } else {
+        if(forward) alignEngineNuc16SSE41<false, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+        else        alignEngineNuc16SSE41<false, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+      }
+    } else {
+      if(do_tb) {
+        if(forward) alignEngineNuc32SSE41<true, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+        else        alignEngineNuc32SSE41<true, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+      } else {
+        if(forward) alignEngineNuc32SSE41<false, true>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+        else        alignEngineNuc32SSE41<false, false>(A, B, N, M, _break_len, _banding, m_o, Diag, FinishCt, FinishCDi, TargetReached);
+      }
     }
   } else
 #endif
