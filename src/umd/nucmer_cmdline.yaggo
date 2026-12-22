@@ -75,6 +75,9 @@ option("batch") {
 option("t", "threads") {
   description "Use NUM threads (2)"
   uint32; typestr "NUM" }
+option("progress") {
+  description "Print progress updates to stderr every minute"
+  off }
 
 # Hidden / experimental options
 option("banded") {

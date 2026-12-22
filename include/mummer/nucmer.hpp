@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <atomic>
 
 #include <mummer/sparseSA.hpp>
 #include <mummer/mgaps.hh>
@@ -309,7 +310,9 @@ public:
     self->thread_align_file(*parser, alignments);
   }
   template<typename Parser, typename AlignmentOut>
-  void thread_align_file(Parser& parser, AlignmentOut alignments) const;
+  void thread_align_file(Parser& parser, AlignmentOut alignments,
+                         std::atomic<uint64_t>* queries_done = nullptr,
+                         std::atomic<uint64_t>* bases_done = nullptr) const;
 
   template<typename AlignmentOut>
   void align_long_sequences(const FastaRecordSeq& query, AlignmentOut alignments) const;
@@ -405,7 +408,9 @@ void FileAligner::align_file(const char* query_path, AlignmentOut alignments, un
 }
 
 template<typename Parser, typename AlignmentOut>
-void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments) const {
+void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments,
+                                    std::atomic<uint64_t>* queries_done,
+                                    std::atomic<uint64_t>* bases_done) const {
   typedef postnuc::Synteny<FastaRecordPtr> synteny_type;
   std::vector<mgaps::Match_t>       fwd_matches(1), bwd_matches(1);
   std::vector<synteny_type>         syntenys;
@@ -495,6 +500,8 @@ void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments) con
         m_clusterer.Cluster_each(bwd_matches.data(), UF, bwd_matches.size() - 1, append_cluster);
       }
       merger.processSyntenys_each(syntenys, Query, alignments);
+      if(queries_done) queries_done->fetch_add(1, std::memory_order_relaxed);
+      if(bases_done) bases_done->fetch_add(Query.len(), std::memory_order_relaxed);
     }
   }
 
