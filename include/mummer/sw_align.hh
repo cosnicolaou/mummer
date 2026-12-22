@@ -17,6 +17,7 @@
 //#define _DEBUG_ASSERT      // performs assert functions to check validity
 //#define _DEBUG_VERBOSE     // outputs various alignment statistics and values
 
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
@@ -110,46 +111,52 @@ public:
   const_iterator cend() const { return m_vec.cend(); }
 };
 
-struct Node
-{
-  long int values[3];
-  char used[3];
-  int m_max;
-
-  long int max() const { return values[m_max]; }
-  void max(int i) { m_max = i; }
-  int edit() const { return m_max; }
-};
-
-struct Diagonal
-{
-  long int          lbound, rbound; // left(lower) and right(upper) bounds
-  auto_vector<Node> I;          // the matrix nodes
-};
-
-// Auto expanding non-square matrix which minimizes allocation / free
+// Reusable workspace for anti-diagonal Smith-Waterman alignment.
+// Uses 3 rolling Structure-of-Arrays (SoA) score buffers (L1-resident)
+// and a flat 1-byte/cell traceback pool (only populated for alignTarget).
 class DiagonalMatrix {
-  std::vector<Diagonal> m_diag;
-  size_t                m_size; // Actual length.
-
 public:
-  DiagonalMatrix() : m_size(0) { }
-
-  Diagonal& operator[](size_t n) {
-    if(n >= m_size) {
-      if(n >= m_diag.size())
-        m_diag.resize(n + 1);
-      m_size = n + 1;
+  struct ScoreBuf32 {
+    long int lbound = 0;
+    long int rbound = -1;
+    std::vector<int32_t> del, ins, mat, maxv;
+    void ensure(size_t n) {
+      if(del.size() < n) {
+        del.resize(n);
+        ins.resize(n);
+        mat.resize(n);
+        maxv.resize(n);
+      }
     }
-    return m_diag[n];
-  }
-  const Diagonal& operator[](size_t n) const {
-    return m_diag[n];
-  }
+  };
+
+  struct ScoreBuf16 {
+    long int lbound = 0;
+    long int rbound = -1;
+    std::vector<int16_t> del, ins, mat, maxv;
+    void ensure(size_t n) {
+      if(del.size() < n) {
+        del.resize(n);
+        ins.resize(n);
+        mat.resize(n);
+        maxv.resize(n);
+      }
+    }
+  };
+
+  ScoreBuf32            s32[3];
+  ScoreBuf16            s16[3];
+  std::vector<uint8_t>  bt_pool;
+  std::vector<long int> diag_lbound;
+  std::vector<size_t>   diag_offset;
+  std::vector<char>     reverse_path;
+
+  DiagonalMatrix() = default;
+
   void clear() noexcept {
-    for(size_t i = 0; i < m_size; ++i)
-      m_diag[i].I.clear();
-    m_size = 0;
+    bt_pool.clear();
+    diag_lbound.clear();
+    diag_offset.clear();
   }
 };
 
@@ -281,9 +288,6 @@ protected:
   bool _alignEngine(const char * A0, long int Astart, long int & Aend,
                     const char * B0, long int Bstart, long int & Bend,
                     std::vector<long int> & Delta, unsigned int m_o, DiagonalMatrix& Diag) const;
-
-  long int scoreMatch (const Diagonal& Diag, long int Dct, long int CDi,
-                       const char * A, const char * B, long int N, unsigned int m_o) const;
 
 };
 
