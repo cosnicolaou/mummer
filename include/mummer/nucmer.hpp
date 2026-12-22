@@ -311,6 +311,8 @@ public:
   }
   template<typename Parser, typename AlignmentOut>
   void thread_align_file(Parser& parser, AlignmentOut alignments,
+                         std::atomic<uint64_t>* queries_done = nullptr,
+                         std::atomic<uint64_t>* bases_done = nullptr,
                          std::atomic<uint64_t>* query_seq_idx = nullptr,
                          uint64_t shard_id = 0,
                          uint64_t num_shards = 1) const;
@@ -410,6 +412,8 @@ void FileAligner::align_file(const char* query_path, AlignmentOut alignments, un
 
 template<typename Parser, typename AlignmentOut>
 void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments,
+                                    std::atomic<uint64_t>* queries_done,
+                                    std::atomic<uint64_t>* bases_done,
                                     std::atomic<uint64_t>* query_seq_idx,
                                     uint64_t shard_id,
                                     uint64_t num_shards) const {
@@ -507,6 +511,8 @@ void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments,
         m_clusterer.Cluster_each(bwd_matches.data(), UF, bwd_matches.size() - 1, append_cluster);
       }
       merger.processSyntenys_each(syntenys, Query, alignments);
+      if(queries_done) queries_done->fetch_add(1, std::memory_order_relaxed);
+      if(bases_done) bases_done->fetch_add(Query.len(), std::memory_order_relaxed);
     }
   }
 

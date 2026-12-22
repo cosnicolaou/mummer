@@ -81,6 +81,9 @@ option("shard-id") {
 option("num-shards") {
   description "Total number of query shards (1 = no sharding)"
   uint64; default 1; typestr "NUM" }
+option("progress") {
+  description "Print progress updates to stderr every minute"
+  off }
 
 # Hidden / experimental options
 option("banded") {
