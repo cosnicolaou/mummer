@@ -75,6 +75,12 @@ option("batch") {
 option("t", "threads") {
   description "Use NUM threads (2)"
   uint32; typestr "NUM" }
+option("shard-id") {
+  description "0-based query shard index to process (requires --num-shards)"
+  uint64; default 0; typestr "NUM" }
+option("num-shards") {
+  description "Total number of query shards (1 = no sharding)"
+  uint64; default 1; typestr "NUM" }
 
 # Hidden / experimental options
 option("banded") {

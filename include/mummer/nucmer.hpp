@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <atomic>
 
 #include <mummer/sparseSA.hpp>
 #include <mummer/mgaps.hh>
@@ -309,7 +310,10 @@ public:
     self->thread_align_file(*parser, alignments);
   }
   template<typename Parser, typename AlignmentOut>
-  void thread_align_file(Parser& parser, AlignmentOut alignments) const;
+  void thread_align_file(Parser& parser, AlignmentOut alignments,
+                         std::atomic<uint64_t>* query_seq_idx = nullptr,
+                         uint64_t shard_id = 0,
+                         uint64_t num_shards = 1) const;
 
   template<typename AlignmentOut>
   void align_long_sequences(const FastaRecordSeq& query, AlignmentOut alignments) const;
@@ -405,7 +409,10 @@ void FileAligner::align_file(const char* query_path, AlignmentOut alignments, un
 }
 
 template<typename Parser, typename AlignmentOut>
-void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments) const {
+void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments,
+                                    std::atomic<uint64_t>* query_seq_idx,
+                                    uint64_t shard_id,
+                                    uint64_t num_shards) const {
   typedef postnuc::Synteny<FastaRecordPtr> synteny_type;
   std::vector<mgaps::Match_t>       fwd_matches(1), bwd_matches(1);
   std::vector<synteny_type>         syntenys;
@@ -456,6 +463,11 @@ void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments) con
     if(j.is_empty()) break;
 
     for(size_t i = 0; i < j->nb_filled; ++i) {
+      if(num_shards > 1 && query_seq_idx) {
+        const uint64_t seq_idx = query_seq_idx->fetch_add(1, std::memory_order_relaxed);
+        if((seq_idx % num_shards) != shard_id)
+          continue;
+      }
       for(char& c : j->data[i].seq)
         c = std::tolower(c);
       size_t space = j->data[i].header.find_first_of(" \t");
