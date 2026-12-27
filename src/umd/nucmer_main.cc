@@ -271,6 +271,12 @@ static std::string current_timestamp() {
   return std::string(buf);
 }
 
+static std::string format_shard_prefix(uint64_t shard_id, uint64_t num_shards) {
+  return (num_shards > 1)
+    ? ("Shard " + std::to_string(shard_id) + "/" + std::to_string(num_shards) + " ")
+    : std::string();
+}
+
 static std::string format_duration(double secs) {
   uint64_t s = static_cast<uint64_t>(secs < 0 ? 0 : secs);
   uint64_t h = s / 3600;
@@ -396,9 +402,7 @@ int main(int argc, char *argv[]) {
   const uint64_t total_query_bases = qstats.bases;
   const size_t   total_batches     = (args.progress_flag && !args.load_given)
     ? count_ref_batches(args.ref_arg, batch_size) : 1;
-  const std::string shard_prefix   = (num_shards > 1)
-    ? ("Shard " + std::to_string(shard_id) + "/" + std::to_string(num_shards) + " ")
-    : std::string();
+  const std::string shard_prefix   = format_shard_prefix(shard_id, num_shards);
 
   const bool use_checkpoint = args.resume_flag && !args.load_given && !args.qry_arg.empty();
   const std::string ckpt_file = output_file + ".ckpt";
