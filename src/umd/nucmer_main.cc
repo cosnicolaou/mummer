@@ -136,6 +136,12 @@ static std::string current_timestamp() {
   return std::string(buf);
 }
 
+static std::string format_shard_prefix(uint64_t shard_id, uint64_t num_shards) {
+  return (num_shards > 1)
+    ? ("Shard " + std::to_string(shard_id) + "/" + std::to_string(num_shards) + " ")
+    : std::string();
+}
+
 static std::string format_duration(double secs) {
   uint64_t s = static_cast<uint64_t>(secs < 0 ? 0 : secs);
   uint64_t h = s / 3600;
@@ -260,6 +266,7 @@ int main(int argc, char *argv[]) {
   const uint64_t total_query_bases = qstats.bases;
   const size_t   total_batches     = (args.progress_flag && !args.load_given)
     ? count_ref_batches(args.ref_arg, batch_size) : 1;
+  const std::string shard_prefix   = format_shard_prefix(0, 1);
   size_t batch_idx = 0;
   double completed_batches_secs = 0.0;
 
@@ -268,7 +275,8 @@ int main(int argc, char *argv[]) {
     const auto batch_start = std::chrono::steady_clock::now();
     const auto idx_start   = batch_start;
     if(args.progress_flag)
-      std::cerr << "[nucmer " << current_timestamp() << "] Batch " << batch_idx << "/" << total_batches
+      std::cerr << "[nucmer " << current_timestamp() << "] " << shard_prefix
+                << "Batch " << batch_idx << "/" << total_batches
                 << ": loading and indexing reference..." << std::endl;
 
     if(!args.load_given)
@@ -277,7 +285,8 @@ int main(int argc, char *argv[]) {
     const uint64_t ref_seqs = aligner->reference_info().size();
     if(args.progress_flag) {
       const double idx_secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - idx_start).count();
-      std::cerr << "[nucmer " << current_timestamp() << "] Batch " << batch_idx << "/" << total_batches << ": indexed " << ref_seqs
+      std::cerr << "[nucmer " << current_timestamp() << "] " << shard_prefix
+                << "Batch " << batch_idx << "/" << total_batches << ": indexed " << ref_seqs
                 << " reference sequences (" << aligner->reference_info().sequence.size()
                 << " bp) in " << format_duration(idx_secs);
       if(!args.qry_arg.empty())
@@ -337,7 +346,8 @@ int main(int argc, char *argv[]) {
           if(bp_rate <= 0.0 && elapsed > 0.0 && bd > 0)
             bp_rate = static_cast<double>(bd) / elapsed;
 
-          std::cerr << "[nucmer " << current_timestamp() << "] Batch " << batch_idx << "/" << total_batches << ": "
+          std::cerr << "[nucmer " << current_timestamp() << "] " << shard_prefix
+                    << "Batch " << batch_idx << "/" << total_batches << ": "
                     << qd << "/" << total_queries << " queries, "
                     << std::fixed << std::setprecision(1) << (bd / 1e6) << "/"
                     << (total_query_bases / 1e6) << " Mbp";
@@ -396,7 +406,8 @@ int main(int argc, char *argv[]) {
       const uint64_t bd = bases_done.load(std::memory_order_relaxed);
       const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - align_start).count();
       completed_batches_secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - batch_start).count();
-      std::cerr << "[nucmer " << current_timestamp() << "] Batch " << batch_idx << "/" << total_batches << " complete: "
+      std::cerr << "[nucmer " << current_timestamp() << "] " << shard_prefix
+                << "Batch " << batch_idx << "/" << total_batches << " complete: "
                 << qd << " queries (" << std::fixed << std::setprecision(1) << (bd / 1e6) << " Mbp), "
                 << (qd * ref_seqs) << " comparisons in " << format_duration(elapsed) << std::endl;
     }
