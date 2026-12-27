@@ -72,6 +72,10 @@ option("batch") {
   description "Proceed by batch of chunks of BASES from the reference"
   uint64; typestr "BASES"
   conflict "save", "load" }
+option("resume") {
+  description "Checkpoint completed batches and resume from the last completed batch"
+  off
+  conflict "save", "load" }
 option("t", "threads") {
   description "Use NUM threads (2)"
   uint32; typestr "NUM" }
@@ -98,6 +102,9 @@ option("G", "genome") {
 option("M", "max-chunk") {
   description "Max chunk. Stop adding sequence for a thread if more than MAX already."
   uint64; typestr "MAX"; default 50000; hidden }
+option("stop-after-batch") {
+  description "Stop after completing NUM batches (for testing batch checkpoint/resume)"
+  uint64; default 0; typestr "NUM"; hidden }
 
 arg("ref") {
   description "Reference sequence file"
