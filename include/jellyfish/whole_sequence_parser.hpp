@@ -12,6 +12,7 @@ struct header_sequence_qual {
   std::string header;
   std::string seq;
   std::string qual;
+  size_t      seq_idx = 0;
 };
 struct sequence_list {
   size_t nb_filled;
@@ -124,8 +125,8 @@ protected:
     const size_t data_size     = buff.data.size();
 
     for(nb_filled = 0; nb_filled < data_size && sequence_read < max_sequence_ && st.stream->peek() != EOF; ++nb_filled) {
-      ++reads_read_;
       header_sequence_qual& fill_buff = buff.data[nb_filled];
+      fill_buff.seq_idx = reads_read_++;
       st.stream->get(); // Skip '>'
       std::getline(*st.stream, fill_buff.header);
       fill_buff.seq.clear();
@@ -143,8 +144,8 @@ protected:
     const size_t data_size     = buff.data.size();
 
     for(nb_filled = 0; nb_filled < data_size && sequence_read < max_sequence_ && st.stream->peek() != EOF; ++nb_filled) {
-      ++reads_read_;
       header_sequence_qual& fill_buff = buff.data[nb_filled];
+      fill_buff.seq_idx = reads_read_++;
       st.stream->get(); // Skip '@'
       std::getline(*st.stream, fill_buff.header);
       fill_buff.seq.clear();
