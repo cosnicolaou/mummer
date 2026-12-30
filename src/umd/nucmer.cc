@@ -42,10 +42,11 @@ void reverse_complement(std::string& s) {
 }
 
 
-void replace_n_random_letter(std::string& s) {
+uint64_t replace_n_random_letter(std::string& s) {
   auto st = s.begin();
   auto en = s.end() - 1;
   const char* bases="acgt";
+  uint64_t count = 0;
   for( ; st < en; ++st) {
     if( *st == 'n' ){
 //        int n=rand()%4; 
@@ -59,8 +60,10 @@ void replace_n_random_letter(std::string& s) {
 //        *st='t';
 //        }
       *st=bases[rand()%4];    
+      ++count;
     }
   }
+  return count;
 }
 
 
@@ -158,7 +161,7 @@ sequence_info::sequence_info(std::istream& data, size_t chunk_size)  {
     records.push_back({ sequence_offset, header_offset });
   }
   sequence += '`';
-  replace_n_random_letter(sequence);
+  n_replaced = replace_n_random_letter(sequence);
   records.push_back({ sequence.size(), headers.size() });
 }
 

@@ -32,6 +32,7 @@ struct batch_checkpoint {
   uint64_t    completed_batches = 0;
   int64_t     ref_offset        = 0;
   int64_t     output_offset     = 0;
+  uint64_t    rand_calls        = 0;
   double      completed_secs    = 0.0;
   std::string config;
 };
@@ -107,6 +108,8 @@ static bool read_checkpoint(const std::string& path, batch_checkpoint& out) {
       } else if(key == "output_offset") {
         out.output_offset = std::stoll(val);
         has_out_off = true;
+      } else if(key == "rand_calls") {
+        out.rand_calls = std::stoull(val);
       } else if(key == "completed_secs") {
         out.completed_secs = std::stod(val);
       } else if(key == "config") {
@@ -133,6 +136,7 @@ static void write_checkpoint(const std::string& path, const batch_checkpoint& ck
        << "completed_batches=" << ckpt.completed_batches << '\n'
        << "ref_offset=" << ckpt.ref_offset << '\n'
        << "output_offset=" << ckpt.output_offset << '\n'
+       << "rand_calls=" << ckpt.rand_calls << '\n'
        << "completed_secs=" << std::setprecision(17) << ckpt.completed_secs << '\n'
        << "config=" << ckpt.config << '\n';
     os.flush();
@@ -242,6 +246,7 @@ int main(int argc, char *argv[]) {
 
   std::ofstream os;
   uint64_t batch_idx = 0;
+  uint64_t total_rand_calls = 0;
   bool resumed = false;
 
   if(use_checkpoint) {
@@ -268,6 +273,9 @@ int main(int argc, char *argv[]) {
       if(!reference.good())
         nucmer_cmdline::error() << "Failed to seek reference file '" << args.ref_arg << "' to offset " << ckpt.ref_offset;
       batch_idx = ckpt.completed_batches;
+      total_rand_calls = ckpt.rand_calls;
+      for(uint64_t i = 0; i < total_rand_calls; ++i)
+        (void)std::rand();
       resumed = true;
       std::cerr << "[nucmer] Resuming from checkpoint '" << ckpt_file << "' after batch "
                 << batch_idx << " (output truncated to " << ckpt.output_offset << " bytes)" << std::endl;
@@ -294,8 +302,10 @@ int main(int argc, char *argv[]) {
     first_iter = false;
     ++batch_idx;
 
-    if(!args.load_given)
+    if(!args.load_given) {
       aligner.reset(new mummer::nucmer::FileAligner(reference, batch_size,  opts));
+      total_rand_calls += aligner->reference_info().n_replaced;
+    }
 
     bool    ref_at_eof = true;
     int64_t ref_offset = 0;
@@ -367,6 +377,7 @@ int main(int argc, char *argv[]) {
       next_ckpt.completed_batches = batch_idx;
       next_ckpt.ref_offset        = ref_offset;
       next_ckpt.output_offset     = static_cast<int64_t>(os.tellp());
+      next_ckpt.rand_calls        = total_rand_calls;
       next_ckpt.config            = ckpt_config;
       write_checkpoint(ckpt_file, next_ckpt);
     }
