@@ -292,7 +292,7 @@ static std::string format_duration(double secs) {
 void query_thread(mummer::nucmer::FileAligner* aligner, sequence_parser* parser,
                   thread_pipe::ostream_buffered* printer, const nucmer_cmdline* args,
                   std::atomic<uint64_t>* queries_done, std::atomic<uint64_t>* bases_done,
-                  std::atomic<uint64_t>* query_seq_idx, uint64_t shard_id, uint64_t num_shards) {
+                  uint64_t shard_id, uint64_t num_shards) {
   auto output_it = printer->begin();
   const bool sam = args->sam_short_given || args->sam_long_given;
 
@@ -308,14 +308,14 @@ void query_thread(mummer::nucmer::FileAligner* aligner, sequence_parser* parser,
       ++output_it;
   };
   aligner->thread_align_file(*parser, print_function, queries_done, bases_done,
-                             query_seq_idx, shard_id, num_shards);
+                             shard_id, num_shards);
   output_it.done();
 }
 
 void query_long(mummer::nucmer::FileAligner* aligner, sequence_parser* parser,
                 thread_pipe::ostream_buffered* printer, const nucmer_cmdline* args,
                 std::atomic<uint64_t>* queries_done, std::atomic<uint64_t>* bases_done,
-                std::atomic<uint64_t>* query_seq_idx, uint64_t shard_id, uint64_t num_shards) {
+                uint64_t shard_id, uint64_t num_shards) {
   auto output_it = printer->begin();
   auto print_function = [&](std::vector<mummer::postnuc::Alignment>&& als,
                             const mummer::nucmer::FastaRecordPtr& Af, const mummer::nucmer::FastaRecordSeq& Bf) {
@@ -328,11 +328,8 @@ void query_long(mummer::nucmer::FileAligner* aligner, sequence_parser* parser,
     sequence_parser::job j(*parser);
     if(j.is_empty()) break;
     for(size_t i = 0; i < j->nb_filled; ++i) {
-      if(num_shards > 1 && query_seq_idx) {
-        const uint64_t seq_idx = query_seq_idx->fetch_add(1, std::memory_order_relaxed);
-        if((seq_idx % num_shards) != shard_id)
-          continue;
-      }
+      if(num_shards > 1 && (j->data[i].seq_idx % num_shards) != shard_id)
+        continue;
       mummer::nucmer::FastaRecordSeq Query(j->data[i].seq.c_str(), j->data[i].seq.length(), j->data[i].header.c_str());
       aligner->align_long_sequences(Query, print_function);
       if(queries_done) queries_done->fetch_add(1, std::memory_order_relaxed);
@@ -529,7 +526,6 @@ int main(int argc, char *argv[]) {
 
     std::atomic<uint64_t> queries_done(0);
     std::atomic<uint64_t> bases_done(0);
-    std::atomic<uint64_t> query_seq_idx(0);
     std::mutex              prog_mtx;
     std::condition_variable prog_cv;
     bool                    align_done = false;
@@ -591,13 +587,13 @@ int main(int argc, char *argv[]) {
 #pragma omp parallel
       {
         query_thread(aligner.get(), &parser, &output, &args, &queries_done, &bases_done,
-                     &query_seq_idx, shard_id, num_shards);
+                     shard_id, num_shards);
       }
 #else // _OPENMP
       std::vector<std::thread> threads;
       for(unsigned int i = 0; i < nb_threads; ++i)
         threads.push_back(std::thread(query_thread, aligner.get(), &parser, &output, &args,
-                                      &queries_done, &bases_done, &query_seq_idx, shard_id, num_shards));
+                                      &queries_done, &bases_done, shard_id, num_shards));
 
       for(auto& th : threads)
         th.join();
@@ -606,7 +602,7 @@ int main(int argc, char *argv[]) {
       // Genome flag on
       sequence_parser    parser(4, 1, 1, streams);
       query_long(aligner.get(), &parser, &output, &args, &queries_done, &bases_done,
-                 &query_seq_idx, shard_id, num_shards);
+                 shard_id, num_shards);
     }
 
     output.close();

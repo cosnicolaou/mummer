@@ -313,7 +313,6 @@ public:
   void thread_align_file(Parser& parser, AlignmentOut alignments,
                          std::atomic<uint64_t>* queries_done = nullptr,
                          std::atomic<uint64_t>* bases_done = nullptr,
-                         std::atomic<uint64_t>* query_seq_idx = nullptr,
                          uint64_t shard_id = 0,
                          uint64_t num_shards = 1) const;
 
@@ -414,7 +413,6 @@ template<typename Parser, typename AlignmentOut>
 void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments,
                                     std::atomic<uint64_t>* queries_done,
                                     std::atomic<uint64_t>* bases_done,
-                                    std::atomic<uint64_t>* query_seq_idx,
                                     uint64_t shard_id,
                                     uint64_t num_shards) const {
   typedef postnuc::Synteny<FastaRecordPtr> synteny_type;
@@ -467,11 +465,8 @@ void FileAligner::thread_align_file(Parser& parser, AlignmentOut alignments,
     if(j.is_empty()) break;
 
     for(size_t i = 0; i < j->nb_filled; ++i) {
-      if(num_shards > 1 && query_seq_idx) {
-        const uint64_t seq_idx = query_seq_idx->fetch_add(1, std::memory_order_relaxed);
-        if((seq_idx % num_shards) != shard_id)
-          continue;
-      }
+      if(num_shards > 1 && (j->data[i].seq_idx % num_shards) != shard_id)
+        continue;
       for(char& c : j->data[i].seq)
         c = std::tolower(c);
       size_t space = j->data[i].header.find_first_of(" \t");
