@@ -198,6 +198,7 @@ struct sequence_info {
   std::vector<record> records;
   std::string         sequence;
   std::string         headers;
+  uint64_t            n_replaced = 0;
 
   static std::unique_ptr<std::ifstream> open_path(const char* path);
 

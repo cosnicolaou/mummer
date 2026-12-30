@@ -40,3 +40,12 @@ fi
 nucmer --delta shard_resume.delta --maxmatch --batch 5000 --shard-id 1 --num-shards 3 -t 4 --progress --resume $D/small_reads_1.fa $D/small_reads_0.fa
 test ! -f shard_resume.delta.ckpt
 diff <(ufasta sort -H shard_ref.delta) <(ufasta sort -H shard_resume.delta)
+
+# Verify rand() state for 'N' base replacement is preserved bit-for-bit across --resume
+awk '/^>/{print; next} {print substr($0,1,20) "NNNNNNNNNN" substr($0,31)}' $D/small_reads_1.fa > small_reads_1_with_n.fa
+nucmer --delta batch_n.delta --maxmatch --batch 5000 small_reads_1_with_n.fa $D/small_reads_0.fa
+nucmer --delta resume_n.delta --maxmatch --batch 5000 --resume --stop-after-batch 2 small_reads_1_with_n.fa $D/small_reads_0.fa
+grep -q '^rand_calls=[1-9]' resume_n.delta.ckpt
+nucmer --delta resume_n.delta --maxmatch --batch 5000 --resume small_reads_1_with_n.fa $D/small_reads_0.fa
+test ! -f resume_n.delta.ckpt
+diff <(ufasta sort -H batch_n.delta) <(ufasta sort -H resume_n.delta)
